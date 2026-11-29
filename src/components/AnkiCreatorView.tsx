@@ -24,6 +24,7 @@ import type {
   TopicRecallItem,
 } from '../types/study';
 import { TopicsRecallView } from './TopicsRecallView';
+import { getOptionalAuthHeaders } from '../utils/firebase';
 import {
   exportAnkiCardsToColonCsv,
   exportAnkiCardsToStandardCsv,
@@ -165,7 +166,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
         continue;
       }
       if (file.size > MAX_SINGLE_PDF_BYTES) {
-        errors.push(`"${file.name}" exceeds the 500 MB limit.`);
+        errors.push(`"${file.name}" exceeds the 250 MB limit.`);
         continue;
       }
       if (queue.some((q) => q.file.name === file.name && q.file.size === file.size)) {
@@ -288,8 +289,16 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
+      const init = buildRequest(controller.signal);
+      const authHeaders = await getOptionalAuthHeaders();
+      const mergedHeaders = {
+        ...(init.headers as Record<string, string> | undefined),
+        ...authHeaders,
+      };
+
       const res = await fetch('/api/anki-cards', {
-        ...buildRequest(controller.signal),
+        ...init,
+        headers: mergedHeaders,
         signal: controller.signal,
       });
 
@@ -304,14 +313,19 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
         return data;
       }
 
+      const isDailyExhausted = res.status === 429 && data?.quotaScope === 'daily';
       const isRetryable =
-        Boolean(data?.retryable) || res.status === 429 || res.status === 503 || res.status === 502;
+        !isDailyExhausted &&
+        (Boolean(data?.retryable) || res.status === 429 || res.status === 503 || res.status === 502);
 
       if (isRetryable && attempt < MAX_ATTEMPTS) {
+        const retryHeader = Number.parseInt(res.headers.get('retry-after') || '', 10);
         const waitSec =
           typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0
             ? Math.min(45, data.retryAfterSeconds)
-            : Math.min(25, attempt * 6);
+            : Number.isFinite(retryHeader) && retryHeader > 0
+              ? Math.min(45, retryHeader)
+              : Math.min(25, attempt * 6);
         const shouldContinue = await waitWithModelSwitchNotice(waitSec, contextLabel);
         if (!shouldContinue) {
           throw new DOMException('Aborted', 'AbortError');
@@ -747,7 +761,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
                 Drop PDF notes here, or click to browse
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Supports single or multiple PDFs (up to 500 MB each) · Select exact page ranges
+                Supports single or multiple PDFs (up to 250 MB each) · Select exact page ranges
               </p>
             </div>
 
@@ -1030,70 +1044,70 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
               const visibleCards = filteredCards.slice(pageStart, pageStart + CARDS_PER_PAGE);
 
               return (
-              <div className="space-y-3">
-                {/* Style Filter Pills & Pagination */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      { id: 'all', label: `All (${cards.length})` },
-                      {
-                        id: 'one_word',
-                        label: `One-Word (${cards.filter((c) => c.cardStyle === 'one_word').length})`,
-                      },
-                      {
-                        id: 'fill_blank',
-                        label: `Fill-in-Blank (${cards.filter((c) => c.cardStyle === 'fill_blank').length})`,
-                      },
-                      {
-                        id: 'descriptive',
-                        label: `Descriptive (${cards.filter((c) => !c.cardStyle || c.cardStyle === 'descriptive').length})`,
-                      },
-                    ] as const
-                  ).map((pill) => (
-                    <button
-                      key={pill.id}
-                      type="button"
-                      onClick={() => {
-                        setStyleFilter(pill.id);
-                        setEditorPage(0);
-                      }}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${styleFilter === pill.id
-                        ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700'
-                        }`}
-                    >
-                      {pill.label}
-                    </button>
-                  ))}
+                <div className="space-y-3">
+                  {/* Style Filter Pills & Pagination */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: `All (${cards.length})` },
+                          {
+                            id: 'one_word',
+                            label: `One-Word (${cards.filter((c) => c.cardStyle === 'one_word').length})`,
+                          },
+                          {
+                            id: 'fill_blank',
+                            label: `Fill-in-Blank (${cards.filter((c) => c.cardStyle === 'fill_blank').length})`,
+                          },
+                          {
+                            id: 'descriptive',
+                            label: `Descriptive (${cards.filter((c) => !c.cardStyle || c.cardStyle === 'descriptive').length})`,
+                          },
+                        ] as const
+                      ).map((pill) => (
+                        <button
+                          key={pill.id}
+                          type="button"
+                          onClick={() => {
+                            setStyleFilter(pill.id);
+                            setEditorPage(0);
+                          }}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${styleFilter === pill.id
+                            ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700'
+                            }`}
+                        >
+                          {pill.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {totalPages > 1 && (
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <button
+                          type="button"
+                          disabled={safePage === 0}
+                          onClick={() => setEditorPage((p) => Math.max(0, p - 1))}
+                          className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          Prev
+                        </button>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {safePage + 1}/{totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safePage >= totalPages - 1}
+                          onClick={() => setEditorPage((p) => Math.min(totalPages - 1, p + 1))}
+                          className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    )}
                   </div>
 
-                  {totalPages > 1 && (
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <button
-                        type="button"
-                        disabled={safePage === 0}
-                        onClick={() => setEditorPage((p) => Math.max(0, p - 1))}
-                        className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                      >
-                        Prev
-                      </button>
-                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {safePage + 1}/{totalPages}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={safePage >= totalPages - 1}
-                        onClick={() => setEditorPage((p) => Math.min(totalPages - 1, p + 1))}
-                        className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                      >
-                        Next
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {visibleCards.map((card, index) => {
+                  {visibleCards.map((card, index) => {
                     const style = card.cardStyle ?? 'descriptive';
                     const styleLabel =
                       style === 'one_word'
@@ -1175,15 +1189,15 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
                     );
                   })}
 
-                <button
-                  type="button"
-                  onClick={handleAddManualCard}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-sky-600 dark:hover:text-sky-300"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add Card</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={handleAddManualCard}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-sky-600 dark:hover:text-sky-300"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Card</span>
+                  </button>
+                </div>
               );
             })()}
 

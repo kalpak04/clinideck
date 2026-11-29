@@ -9,6 +9,7 @@ import {
   Cpu,
   RotateCcw,
 } from 'lucide-react';
+import { getFirebaseServices } from '../utils/firebase';
 
 interface AdminModalProps {
   isOpen: boolean;
@@ -44,13 +45,22 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [resetting, setResetting] = useState(false);
 
+  const getAdminHeaders = async (): Promise<Record<string, string>> => {
+    const services = getFirebaseServices();
+    const token = await services?.auth.currentUser?.getIdToken().catch(() => null);
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  };
+
   const fetchModels = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/models', { cache: 'no-store' });
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/models', { cache: 'no-store', headers });
       if (res.ok) {
         const json = (await res.json()) as ModelsResponse;
         setData(json);
+      } else if (res.status === 401 || res.status === 403) {
+        onNotify('Admin authorization failed on server.', 'error');
       }
     } catch {
       // Ignore
@@ -70,10 +80,13 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   const handleResetCooldowns = async () => {
     setResetting(true);
     try {
-      const res = await fetch('/api/admin/reset-models', { method: 'POST' });
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/reset-models', { method: 'POST', headers });
       if (res.ok) {
         onNotify('All model pool cooldowns cleared.');
         await fetchModels();
+      } else {
+        onNotify('Admin authorization required to reset cooldowns.', 'error');
       }
     } catch {
       onNotify('Failed to reset model cooldowns.', 'error');

@@ -1,5 +1,5 @@
 import { PDFDocument } from 'pdf-lib';
-import type { ExtractionDensity } from '../types/study';
+import type { ExtractionDensity, SourceFileCoverage } from '../types/study';
 
 export const MAX_SINGLE_PDF_BYTES = 250 * 1024 * 1024; // 250 MB per PDF
 export const TARGET_BATCH_MAX_BYTES = 2 * 1024 * 1024; // 2.0 MB fast, proxy-safe & TPM-friendly target per batch
@@ -182,4 +182,31 @@ export async function slicePdfBatchAdaptive(
   const left = await slicePdfBatchAdaptive(srcDoc, pages1Based.slice(0, mid), maxBytes);
   const right = await slicePdfBatchAdaptive(srcDoc, pages1Based.slice(mid), maxBytes);
   return [...left, ...right];
+}
+
+export function mergeSourceCoverage(
+  existing: SourceFileCoverage[] | undefined,
+  fileName: string,
+  totalPages: number,
+  newlyCovered: number[]
+): SourceFileCoverage[] {
+  const list = existing ? [...existing] : [];
+  const idx = list.findIndex((s) => s.name === fileName);
+  if (idx === -1) {
+    list.push({
+      name: fileName,
+      totalPages,
+      coveredPages: Array.from(new Set(newlyCovered)).sort((a, b) => a - b),
+    });
+  } else {
+    const merged = Array.from(
+      new Set([...list[idx].coveredPages, ...newlyCovered])
+    ).sort((a, b) => a - b);
+    list[idx] = {
+      ...list[idx],
+      totalPages: Math.max(list[idx].totalPages, totalPages),
+      coveredPages: merged,
+    };
+  }
+  return list;
 }

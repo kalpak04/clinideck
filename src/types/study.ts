@@ -104,6 +104,7 @@ export interface StudyDeck {
   fileName: string;
   subject: string;
   createdAt: string;
+  updatedAt?: string;
   summary: string;
   keyTopics: string[];
   flashcards: Flashcard[];

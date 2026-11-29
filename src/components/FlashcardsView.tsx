@@ -19,6 +19,7 @@ interface FlashcardsViewProps {
   cards: Flashcard[];
   keyTopics: string[];
   isExpanding: boolean;
+  initialFilter?: FormatFilter;
   onRateCard: (cardId: string, confidence: ConfidenceLevel) => void;
   onToggleStar: (cardId: string) => void;
   onUpdateCard: (card: Flashcard) => void;
@@ -32,13 +33,18 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   cards,
   keyTopics,
   isExpanding,
+  initialFilter = 'all',
   onRateCard,
   onToggleStar,
   onUpdateCard,
   onAddCard,
   onExpandDeck,
 }) => {
-  const [filter, setFilter] = useState<FormatFilter>('all');
+  const [filter, setFilter] = useState<FormatFilter>(initialFilter);
+
+  useEffect(() => {
+    setFilter(initialFilter);
+  }, [initialFilter]);
   const [topicFilter, setTopicFilter] = useState<string>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [shuffleSeed, setShuffleSeed] = useState<number>(0);
@@ -571,7 +577,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
             </div>
 
             {/* Dual-coded Confidence Rating Buttons */}
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => handleRateAndAdvance(activeCard.id, 'again')}

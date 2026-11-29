@@ -45,6 +45,10 @@ export const MCQQuizView: React.FC<MCQQuizViewProps> = ({
   const [formatFilter, setFormatFilter] = useState<'all' | ConceptFormat>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [onlyStarred, setOnlyStarred] = useState<boolean>(initialMarkedOnly);
+
+  useEffect(() => {
+    setOnlyStarred(initialMarkedOnly);
+  }, [initialMarkedOnly]);
   const [retryIds, setRetryIds] = useState<string[] | null>(null);
 
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -199,6 +203,7 @@ export const MCQQuizView: React.FC<MCQQuizViewProps> = ({
                 type="button"
                 onClick={() => {
                   setFormatFilter(opt.id);
+                  if (opt.id === 'all') setOnlyStarred(false);
                   setRetryIds(null);
                   setCurrentIndex(0);
                   setAnswers({});
@@ -460,6 +465,7 @@ export const MCQQuizView: React.FC<MCQQuizViewProps> = ({
             onClick={() => {
               setFormatFilter('all');
               setSourceFilter('all');
+              setOnlyStarred(false);
               setRetryIds(null);
             }}
             className="mt-4 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 dark:bg-sky-500 dark:text-slate-950"

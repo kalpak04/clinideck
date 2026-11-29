@@ -75,7 +75,7 @@ export const QABankView: React.FC<QABankViewProps> = ({
       }
       return true;
     });
-  }, [items, formatFilter, topicFilter, sourceFilter, hideRevised, search]);
+  }, [items, formatFilter, topicFilter, sourceFilter, hideRevised, onlyStarred, search]);
 
   useEffect(() => {
     setPage(1);
@@ -270,6 +270,7 @@ export const QABankView: React.FC<QABankViewProps> = ({
               setTopicFilter('all');
               setSourceFilter('all');
               setHideRevised(false);
+              setOnlyStarred(false);
             }}
             className="mt-4 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 dark:bg-sky-500 dark:text-slate-950"
           >

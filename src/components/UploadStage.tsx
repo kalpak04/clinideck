@@ -30,6 +30,7 @@ import {
   inspectPdfPageCount,
   parsePageRangeInput,
 } from '../utils/pdfSlicer';
+import { getOptionalAuthHeaders } from '../utils/firebase';
 
 interface UploadStageProps {
   appendTargetDeck: StudyDeck | null;
@@ -322,11 +323,12 @@ export const UploadStage: React.FC<UploadStageProps> = ({
 
     setIsExtractingText(true);
     try {
+      const authHeaders = await getOptionalAuthHeaders();
       const response = await fetch('/api/extract', {
         method: 'POST',
         credentials: 'include',
         redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           notesText: notesText.trim(),
           focus,
@@ -618,7 +620,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
               <div
                 role="tablist"
                 aria-label="Input method"
-                className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80"
+                className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80"
               >
                 <button
                   type="button"
@@ -628,7 +630,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                     setInputMode('pdf');
                     setError(null);
                   }}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors sm:whitespace-nowrap shrink-0 ${
                     inputMode === 'pdf'
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -644,7 +646,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                     setInputMode('text');
                     setError(null);
                   }}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors sm:whitespace-nowrap shrink-0 ${
                     inputMode === 'text'
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'

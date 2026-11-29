@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Mail,
@@ -16,7 +16,11 @@ import {
   signInWithEmailAndPassword,
   signInWithPopup,
 } from 'firebase/auth';
-import { getFirebaseServices, isFirebaseConfigured } from '../utils/firebase';
+import {
+  ensureFirebaseInitialized,
+  getFirebaseServices,
+  isFirebaseConfigured,
+} from '../utils/firebase';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -37,10 +41,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [configured, setConfigured] = useState(() => isFirebaseConfigured());
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setView('signin');
+    setError(null);
+    setInfo(null);
+    void ensureFirebaseInitialized().then((ready) => {
+      setConfigured(ready);
+    });
+  }, [isOpen]);
 
   if (!isOpen) return null;
-
-  const configured = isFirebaseConfigured();
 
   const formatAuthError = (err: unknown): string => {
     const code =

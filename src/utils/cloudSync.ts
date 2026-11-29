@@ -10,7 +10,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import type { AnkiCardItem, SavedAnkiDeck, StudyDeck } from '../types/study';
-import { getFirebaseServices } from './firebase';
+import { getFirebaseServices, checkAdminStatusServerSide } from './firebase';
 
 const ANKI_CHUNK_SIZE = 250;
 
@@ -156,7 +156,8 @@ export async function fetchAnkiDecksFromCloud(uid: string): Promise<SavedAnkiDec
 
 export function mergeStudyDecks(
   local: StudyDeck[],
-  cloud: StudyDeck[]
+  cloud: StudyDeck[],
+  pendingLocalIds?: Set<string>
 ): { merged: StudyDeck[]; toUpload: StudyDeck[] } {
   const byId = new Map<string, StudyDeck>();
   for (const d of cloud) byId.set(d.id, d);
@@ -168,10 +169,13 @@ export function mergeStudyDecks(
       byId.set(d.id, d);
       toUpload.push(d);
     } else {
+      const isPending = Boolean(pendingLocalIds?.has(d.id));
+      const localUpdatedMs = d.updatedAt ? new Date(d.updatedAt).getTime() : 0;
+      const cloudUpdatedMs = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
       const localCount = d.flashcards.length + d.qaItems.length + d.mcqs.length;
       const cloudCount =
         existing.flashcards.length + existing.qaItems.length + existing.mcqs.length;
-      if (localCount > cloudCount) {
+      if (isPending || (localUpdatedMs > cloudUpdatedMs && localCount >= cloudCount) || localCount > cloudCount) {
         byId.set(d.id, d);
         toUpload.push(d);
       }
@@ -210,14 +214,20 @@ export function mergeAnkiDecks(
 }
 
 export async function checkUserIsAdmin(uid: string, email?: string | null): Promise<boolean> {
-  const adminEmails = String(import.meta.env.VITE_ADMIN_EMAILS || '')
-    .split(',')
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-  if (email && adminEmails.includes(email.trim().toLowerCase())) {
-    return true;
-  }
+  // Primary: server-side verification via /api/admin/status (no admin emails sent to client)
   const services = getFirebaseServices();
+  if (services) {
+    try {
+      const idToken = await services.auth.currentUser?.getIdToken();
+      if (idToken) {
+        return await checkAdminStatusServerSide(idToken);
+      }
+    } catch {
+      // Fall through to legacy checks
+    }
+  }
+
+  // Fallback: check custom claim or Firestore admins/{uid} directly
   if (!services) return false;
   try {
     const tokenResult = await services.auth.currentUser?.getIdTokenResult();

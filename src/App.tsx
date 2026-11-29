@@ -21,13 +21,20 @@ import type {
   TopicRecallItem,
 } from './types/study';
 import {
+  clearSyncedDecksForScope,
   convertStudyDeckToSavedAnkiDeck,
   deleteAnkiDeckFromDb,
   deleteDeckFromDb,
+  getStorageScope,
+  getUnsyncedDecksForScope,
+  GUEST_STORAGE_SCOPE,
   isLegacyAnkiStudyDeck,
+  loadAnkiDeckRecordsFromDb,
   loadAnkiDecksFromDb,
+  loadDeckRecordsFromDb,
   loadDecksFromDb,
   loadThemePreference,
+  markDeckSyncStatusInDb,
   parseImportedDeckJson,
   saveAnkiDeckToDb,
   saveDeckToDb,
@@ -38,6 +45,7 @@ import {
   formatPageNumbersCompact,
   getPagesPerBatch,
   loadPdfDocument,
+  mergeSourceCoverage,
   slicePdfBatchAdaptive,
 } from './utils/pdfSlicer';
 import { createSampleNeetPgDeck } from './data/sampleDeck';
@@ -54,7 +62,11 @@ import { AnkiCreatorView } from './components/AnkiCreatorView';
 import { TopicsRecallView } from './components/TopicsRecallView';
 import { AuthModal } from './components/AuthModal';
 import { AdminModal } from './components/AdminModal';
-import { getFirebaseServices } from './utils/firebase';
+import {
+  ensureFirebaseInitialized,
+  getFirebaseServices,
+  getOptionalAuthHeaders,
+} from './utils/firebase';
 import {
   checkUserIsAdmin,
   deleteAnkiDeckFromCloud,
@@ -102,11 +114,19 @@ interface SliceExtractResult {
   modelLabel?: string;
 }
 
+class PartialSliceError extends Error {
+  remainingPages: number[];
+  constructor(message: string, remainingPages: number[]) {
+    super(message);
+    this.remainingPages = remainingPages;
+  }
+}
+
 class BatchFetchError extends Error {
   status: number;
   retryable: boolean;
   retryAfterSeconds?: number;
-  quotaScope?: 'minute' | 'daily';
+  quotaScope?: 'minute' | 'daily' | 'concurrency';
   splitRecommended: boolean;
   authRedirect: boolean;
 
@@ -116,7 +136,7 @@ class BatchFetchError extends Error {
       status: number;
       retryable?: boolean;
       retryAfterSeconds?: number;
-      quotaScope?: 'minute' | 'daily';
+      quotaScope?: 'minute' | 'daily' | 'concurrency';
       splitRecommended?: boolean;
       authRedirect?: boolean;
     }
@@ -184,33 +204,6 @@ async function trySilentSessionRefresh(): Promise<boolean> {
   return checkApiSessionHealthy();
 }
 
-function mergeSourceCoverage(
-  existing: SourceFileCoverage[] | undefined,
-  fileName: string,
-  totalPages: number,
-  newlyCovered: number[]
-): SourceFileCoverage[] {
-  const list = existing ? [...existing] : [];
-  const idx = list.findIndex((s) => s.name === fileName);
-  if (idx === -1) {
-    list.push({
-      name: fileName,
-      totalPages,
-      coveredPages: Array.from(new Set(newlyCovered)).sort((a, b) => a - b),
-    });
-  } else {
-    const merged = Array.from(
-      new Set([...list[idx].coveredPages, ...newlyCovered])
-    ).sort((a, b) => a - b);
-    list[idx] = {
-      ...list[idx],
-      totalPages: Math.max(list[idx].totalPages, totalPages),
-      coveredPages: merged,
-    };
-  }
-  return list;
-}
-
 export default function App() {
   const [decks, setDecks] = useState<StudyDeck[]>([]);
   const [decksLoaded, setDecksLoaded] = useState(false);
@@ -220,12 +213,17 @@ export default function App() {
   const [savedAnkiDecks, setSavedAnkiDecks] = useState<SavedAnkiDeck[]>([]);
   const [activeAnkiDeckId, setActiveAnkiDeckId] = useState<string | null>(null);
   const [studyMode, setStudyMode] = useState<StudyMode>('flashcards');
+  const [drillMarkedFlashcards, setDrillMarkedFlashcards] = useState(false);
+  const [drillMarkedMcqs, setDrillMarkedMcqs] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const userRef = useRef<User | null>(null);
+  const activeScopeRef = useRef<string>(GUEST_STORAGE_SCOPE);
+  const userInitiatedSignOutRef = useRef<boolean>(false);
+  const lastSyncWarnAtRef = useRef<number>(0);
   const ankiDecksRef = useRef<SavedAnkiDeck[]>([]);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -270,48 +268,97 @@ export default function App() {
     userRef.current = user;
   }, [user]);
 
-  // Initial load from IndexedDB (with automatic migration of legacy Anki decks)
+  const ACTIVE_UID_KEY = 'clinideck_active_uid';
+
+  const getPendingDeletesKey = (scope: string) => `clinideck_pending_deletes_v1__${scope}`;
+  const loadPendingDeletes = (scope: string): { study: string[]; anki: string[] } => {
+    try {
+      const raw = localStorage.getItem(getPendingDeletesKey(scope));
+      if (!raw) return { study: [], anki: [] };
+      const parsed = JSON.parse(raw) as { study?: unknown; anki?: unknown };
+      return {
+        study: Array.isArray(parsed.study) ? parsed.study.map(String) : [],
+        anki: Array.isArray(parsed.anki) ? parsed.anki.map(String) : [],
+      };
+    } catch {
+      return { study: [], anki: [] };
+    }
+  };
+  const savePendingDeletes = (scope: string, pending: { study: string[]; anki: string[] }) => {
+    try {
+      if (pending.study.length === 0 && pending.anki.length === 0) {
+        localStorage.removeItem(getPendingDeletesKey(scope));
+      } else {
+        localStorage.setItem(getPendingDeletesKey(scope), JSON.stringify(pending));
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  const warnSyncPausedOnce = (msg: string) => {
+    const now = Date.now();
+    if (now - lastSyncWarnAtRef.current > 8000) {
+      lastSyncWarnAtRef.current = now;
+      notify(msg, 'error');
+    }
+  };
+
+  const loadScopeIntoState = async (scope: string) => {
+    const [loadedDecks, loadedAnkiDecks] = await Promise.all([
+      loadDecksFromDb(scope),
+      loadAnkiDecksFromDb(scope),
+    ]);
+
+    const regularDecks: StudyDeck[] = [];
+    const migratedAnki: SavedAnkiDeck[] = [];
+    const existingAnkiIds = new Set(loadedAnkiDecks.map((d) => d.id));
+
+    for (const d of loadedDecks) {
+      if (isLegacyAnkiStudyDeck(d)) {
+        const converted = convertStudyDeckToSavedAnkiDeck(d);
+        if (!existingAnkiIds.has(converted.id)) {
+          migratedAnki.push(converted);
+          existingAnkiIds.add(converted.id);
+          void saveAnkiDeckToDb(converted, scope, { syncPending: true });
+        }
+        void deleteDeckFromDb(d.id, scope);
+      } else {
+        regularDecks.push(d);
+      }
+    }
+
+    const allAnkiDecks = [...migratedAnki, ...loadedAnkiDecks].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+
+    setDecks(regularDecks);
+    decksRef.current = regularDecks;
+    setSavedAnkiDecks(allAnkiDecks);
+    ankiDecksRef.current = allAnkiDecks;
+
+    if (regularDecks.length > 0) {
+      setActiveDeckId((prev) =>
+        prev && regularDecks.some((d) => d.id === prev) ? prev : regularDecks[0].id
+      );
+    } else {
+      setActiveDeckId(null);
+      if (allAnkiDecks.length > 0) {
+        setActiveAnkiDeckId(allAnkiDecks[0].id);
+        setShowAnkiCreator(true);
+      } else {
+        setActiveAnkiDeckId(null);
+      }
+    }
+  };
+
+  // Initial load from IndexedDB guest scope (with automatic migration of legacy Anki decks)
   useEffect(() => {
     let mounted = true;
     void (async () => {
-      const [loadedDecks, loadedAnkiDecks] = await Promise.all([
-        loadDecksFromDb(),
-        loadAnkiDecksFromDb(),
-      ]);
+      activeScopeRef.current = GUEST_STORAGE_SCOPE;
+      await loadScopeIntoState(GUEST_STORAGE_SCOPE);
       if (!mounted) return;
-
-      const regularDecks: StudyDeck[] = [];
-      const migratedAnki: SavedAnkiDeck[] = [];
-      const existingAnkiIds = new Set(loadedAnkiDecks.map((d) => d.id));
-
-      for (const d of loadedDecks) {
-        if (isLegacyAnkiStudyDeck(d)) {
-          const converted = convertStudyDeckToSavedAnkiDeck(d);
-          if (!existingAnkiIds.has(converted.id)) {
-            migratedAnki.push(converted);
-            existingAnkiIds.add(converted.id);
-            void saveAnkiDeckToDb(converted);
-          }
-          void deleteDeckFromDb(d.id);
-        } else {
-          regularDecks.push(d);
-        }
-      }
-
-      const allAnkiDecks = [...migratedAnki, ...loadedAnkiDecks].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      );
-
-      setDecks(regularDecks);
-      decksRef.current = regularDecks;
-      setSavedAnkiDecks(allAnkiDecks);
-
-      if (regularDecks.length > 0) {
-        setActiveDeckId(regularDecks[0].id);
-      } else if (allAnkiDecks.length > 0) {
-        setActiveAnkiDeckId(allAnkiDecks[0].id);
-        setShowAnkiCreator(true);
-      }
       setDecksLoaded(true);
     })();
     return () => {
@@ -319,68 +366,253 @@ export default function App() {
     };
   }, []);
 
-  // Subscribe to Firebase Auth & merge/sync decks across devices
+  // Subscribe to Firebase Auth & merge/sync decks across devices with strict account isolation
   useEffect(() => {
     if (!decksLoaded) return;
-    const services = getFirebaseServices();
-    if (!services) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
 
-    const unsubscribe = onAuthStateChanged(services.auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      userRef.current = firebaseUser;
+    void ensureFirebaseInitialized().then((ready) => {
+      if (cancelled || !ready) return;
+      const services = getFirebaseServices();
+      if (!services) return;
 
-      if (!firebaseUser) {
-        setIsAdmin(false);
-        return;
-      }
+      unsubscribe = onAuthStateChanged(services.auth, (firebaseUser) => {
+        setUser(firebaseUser);
+        userRef.current = firebaseUser;
 
-      void (async () => {
-        setIsSyncing(true);
-        try {
-          const [adminFlag, cloudStudy, cloudAnki] = await Promise.all([
-            checkUserIsAdmin(firebaseUser.uid, firebaseUser.email),
-            fetchStudyDecksFromCloud(firebaseUser.uid),
-            fetchAnkiDecksFromCloud(firebaseUser.uid),
+        if (!firebaseUser) {
+          setIsAdmin(false);
+          activeScopeRef.current = GUEST_STORAGE_SCOPE;
+          const wasUserSignOut = userInitiatedSignOutRef.current;
+          userInitiatedSignOutRef.current = false;
+
+          let expiredUid: string | null = null;
+          try {
+            expiredUid = localStorage.getItem(ACTIVE_UID_KEY);
+          } catch {
+            expiredUid = null;
+          }
+
+          if (!wasUserSignOut && expiredUid) {
+            // Authentication expired or was revoked: isolate UI from previous account
+            // WITHOUT deleting any local/unsynced study materials for that account.
+            void (async () => {
+              const expiredScope = getStorageScope(expiredUid);
+              const unsynced = await getUnsyncedDecksForScope(expiredScope);
+              await loadScopeIntoState(GUEST_STORAGE_SCOPE);
+              if (unsynced.totalUnsynced > 0) {
+                notify(
+                  `Your session expired. ${unsynced.totalUnsynced} unsynced deck(s) are safely preserved locally — sign back in to resume syncing.`,
+                  'error'
+                );
+              } else {
+                notify('Your session expired. Sign back in to access your synced study decks.', 'error');
+              }
+            })();
+          }
+          return;
+        }
+
+        void (async () => {
+          setIsSyncing(true);
+          const userScope = getStorageScope(firebaseUser.uid);
+          activeScopeRef.current = userScope;
+
+          let lastUid: string | null = null;
+          try {
+            lastUid = localStorage.getItem(ACTIVE_UID_KEY);
+          } catch {
+            lastUid = null;
+          }
+
+          const isAccountSwitch = Boolean(lastUid && lastUid !== firebaseUser.uid);
+          if (isAccountSwitch && lastUid) {
+            // Account switch: clear synced cache for previous user ONLY; preserve any unsynced
+            // study materials in the previous user's isolated scope without leaking them to this user.
+            decksRef.current = [];
+            ankiDecksRef.current = [];
+            setDecks([]);
+            setSavedAnkiDecks([]);
+            setActiveDeckId(null);
+            setActiveAnkiDeckId(null);
+            await clearSyncedDecksForScope(getStorageScope(lastUid));
+          }
+
+          const [userStudyRecords, userAnkiRecords, guestStudyRecords, guestAnkiRecords] =
+            await Promise.all([
+              loadDeckRecordsFromDb(userScope),
+              loadAnkiDeckRecordsFromDb(userScope),
+              isAccountSwitch ? Promise.resolve([]) : loadDeckRecordsFromDb(GUEST_STORAGE_SCOPE),
+              isAccountSwitch ? Promise.resolve([]) : loadAnkiDeckRecordsFromDb(GUEST_STORAGE_SCOPE),
+            ]);
+
+          const pendingStudyIds = new Set<string>([
+            ...userStudyRecords.filter((r) => r.syncPending).map((r) => r.id),
+            ...guestStudyRecords.map((r) => r.id),
           ]);
-          setIsAdmin(adminFlag);
-          void upsertUserProfileInCloud(
-            firebaseUser.uid,
-            firebaseUser.email,
-            firebaseUser.displayName
+          const localStudyMap = new Map<string, StudyDeck>();
+          for (const r of userStudyRecords) localStudyMap.set(r.id, r.data);
+          for (const r of guestStudyRecords) {
+            if (!localStudyMap.has(r.id)) localStudyMap.set(r.id, r.data);
+          }
+
+          const localAnkiMap = new Map<string, SavedAnkiDeck>();
+          for (const r of userAnkiRecords) localAnkiMap.set(r.id, r.data);
+          for (const r of guestAnkiRecords) {
+            if (!localAnkiMap.has(r.id)) localAnkiMap.set(r.id, r.data);
+          }
+
+          const localStudyList = Array.from(localStudyMap.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          const localAnkiList = Array.from(localAnkiMap.values()).sort(
+            (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
           );
 
-          const studyMerge = mergeStudyDecks(decksRef.current, cloudStudy);
-          const ankiMerge = mergeAnkiDecks(ankiDecksRef.current, cloudAnki);
-
-          setDecks(studyMerge.merged);
-          decksRef.current = studyMerge.merged;
-          setSavedAnkiDecks(ankiMerge.merged);
-          ankiDecksRef.current = ankiMerge.merged;
-
-          for (const d of studyMerge.merged) void saveDeckToDb(d);
-          for (const a of ankiMerge.merged) void saveAnkiDeckToDb(a);
-
-          await Promise.all([
-            ...studyMerge.toUpload.map((d) => syncStudyDeckToCloud(firebaseUser.uid, d)),
-            ...ankiMerge.toUpload.map((a) => syncAnkiDeckToCloud(firebaseUser.uid, a)),
-          ]);
-
-          if (studyMerge.merged.length > 0 && !activeDeckId) {
-            setActiveDeckId(studyMerge.merged[0].id);
-          } else if (ankiMerge.merged.length > 0 && !activeAnkiDeckId && studyMerge.merged.length === 0) {
-            setActiveAnkiDeckId(ankiMerge.merged[0].id);
-            setShowAnkiCreator(true);
+          // Persist guest-created decks into user's isolated scope as syncPending=true immediately
+          // so even if cloud sync fails below, they remain safely tracked under this account.
+          if (!isAccountSwitch && (guestStudyRecords.length > 0 || guestAnkiRecords.length > 0)) {
+            await Promise.all([
+              ...guestStudyRecords.map((r) =>
+                saveDeckToDb(r.data, userScope, { syncPending: true }).then(() =>
+                  deleteDeckFromDb(r.id, GUEST_STORAGE_SCOPE)
+                )
+              ),
+              ...guestAnkiRecords.map((r) =>
+                saveAnkiDeckToDb(r.data, userScope, { syncPending: true }).then(() =>
+                  deleteAnkiDeckFromDb(r.id, GUEST_STORAGE_SCOPE)
+                )
+              ),
+            ]);
           }
-        } catch (err) {
-          console.error('[CliniDeck cloud sync error]:', err);
-          notify('Cloud sync paused — working offline with local library.', 'error');
-        } finally {
-          setIsSyncing(false);
-        }
-      })();
+
+          try {
+            localStorage.setItem(ACTIVE_UID_KEY, firebaseUser.uid);
+          } catch {
+            // Ignore
+          }
+
+          try {
+            // Flush any queued offline deletions before fetching cloud decks
+            const pendingDeletes = loadPendingDeletes(userScope);
+            const remainingDelStudy: string[] = [];
+            for (const delId of pendingDeletes.study) {
+              try {
+                await deleteStudyDeckFromCloud(firebaseUser.uid, delId);
+              } catch {
+                remainingDelStudy.push(delId);
+              }
+            }
+            const remainingDelAnki: string[] = [];
+            for (const delId of pendingDeletes.anki) {
+              try {
+                await deleteAnkiDeckFromCloud(firebaseUser.uid, delId);
+              } catch {
+                remainingDelAnki.push(delId);
+              }
+            }
+            savePendingDeletes(userScope, { study: remainingDelStudy, anki: remainingDelAnki });
+
+            const [adminFlag, cloudStudyRaw, cloudAnkiRaw] = await Promise.all([
+              checkUserIsAdmin(firebaseUser.uid, firebaseUser.email),
+              fetchStudyDecksFromCloud(firebaseUser.uid),
+              fetchAnkiDecksFromCloud(firebaseUser.uid),
+            ]);
+            const cloudStudy = cloudStudyRaw.filter((d) => !remainingDelStudy.includes(d.id));
+            const cloudAnki = cloudAnkiRaw.filter((a) => !remainingDelAnki.includes(a.id));
+
+            setIsAdmin(adminFlag);
+            void upsertUserProfileInCloud(
+              firebaseUser.uid,
+              firebaseUser.email,
+              firebaseUser.displayName
+            );
+
+            const studyMerge = mergeStudyDecks(localStudyList, cloudStudy, pendingStudyIds);
+            const ankiMerge = mergeAnkiDecks(localAnkiList, cloudAnki);
+
+            setDecks(studyMerge.merged);
+            decksRef.current = studyMerge.merged;
+            setSavedAnkiDecks(ankiMerge.merged);
+            ankiDecksRef.current = ankiMerge.merged;
+
+            const toUploadStudyIds = new Set(studyMerge.toUpload.map((d) => d.id));
+            const toUploadAnkiIds = new Set(ankiMerge.toUpload.map((a) => a.id));
+
+            await Promise.all([
+              ...studyMerge.merged.map((d) =>
+                saveDeckToDb(d, userScope, {
+                  syncPending: toUploadStudyIds.has(d.id) || pendingStudyIds.has(d.id),
+                })
+              ),
+              ...ankiMerge.merged.map((a) =>
+                saveAnkiDeckToDb(a, userScope, {
+                  syncPending: toUploadAnkiIds.has(a.id),
+                })
+              ),
+            ]);
+
+            const uploadResults = await Promise.allSettled([
+              ...studyMerge.toUpload.map(async (d) => {
+                await syncStudyDeckToCloud(firebaseUser.uid, d);
+                await markDeckSyncStatusInDb('study', d.id, userScope, false);
+              }),
+              ...ankiMerge.toUpload.map(async (a) => {
+                await syncAnkiDeckToCloud(firebaseUser.uid, a);
+                await markDeckSyncStatusInDb('anki', a.id, userScope, false);
+              }),
+            ]);
+
+            const failedUploads = uploadResults.filter((r) => r.status === 'rejected').length;
+            if (failedUploads > 0) {
+              warnSyncPausedOnce(
+                `Cloud sync incomplete (${failedUploads} item(s) saved locally and queued for retry).`
+              );
+            }
+
+            if (studyMerge.merged.length > 0) {
+              setActiveDeckId((prev) =>
+                prev && studyMerge.merged.some((d) => d.id === prev)
+                  ? prev
+                  : studyMerge.merged[0].id
+              );
+            } else {
+              setActiveDeckId(null);
+            }
+
+            if (ankiMerge.merged.length > 0 && studyMerge.merged.length === 0) {
+              setActiveAnkiDeckId(ankiMerge.merged[0].id);
+              setShowAnkiCreator(true);
+            } else if (ankiMerge.merged.length === 0) {
+              setActiveAnkiDeckId(null);
+            }
+          } catch (err) {
+            console.error('[CliniDeck cloud sync error]:', err);
+            // Keep all local & unsynced decks visible and preserved in userScope
+            setDecks(localStudyList);
+            decksRef.current = localStudyList;
+            setSavedAnkiDecks(localAnkiList);
+            ankiDecksRef.current = localAnkiList;
+            if (localStudyList.length > 0) {
+              setActiveDeckId((prev) =>
+                prev && localStudyList.some((d) => d.id === prev) ? prev : localStudyList[0].id
+              );
+            } else {
+              setActiveDeckId(null);
+            }
+            notify('Cloud sync paused — working offline with your local library.', 'error');
+          } finally {
+            setIsSyncing(false);
+          }
+        })();
+      });
     });
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, [decksLoaded]);
 
   const activeDeck = useMemo(
@@ -408,35 +640,59 @@ export default function App() {
   };
 
   const upsertDeck = (updatedDeck: StudyDeck) => {
+    const scope = activeScopeRef.current;
+    const currentUser = userRef.current;
+    const stampedDeck: StudyDeck = {
+      ...updatedDeck,
+      updatedAt: updatedDeck.updatedAt || new Date().toISOString(),
+    };
     setDecks((prev) => {
-      const exists = prev.some((d) => d.id === updatedDeck.id);
+      const exists = prev.some((d) => d.id === stampedDeck.id);
       const next = exists
-        ? prev.map((d) => (d.id === updatedDeck.id ? updatedDeck : d))
-        : [updatedDeck, ...prev];
+        ? prev.map((d) => (d.id === stampedDeck.id ? stampedDeck : d))
+        : [stampedDeck, ...prev];
       decksRef.current = next;
       return next;
     });
-    void saveDeckToDb(updatedDeck).then((res) => {
+    void saveDeckToDb(stampedDeck, scope, { syncPending: true }).then((res) => {
       if (!res.ok && res.error) notify(res.error, 'error');
     });
-    if (userRef.current) {
-      void syncStudyDeckToCloud(userRef.current.uid, updatedDeck).catch(() => {});
+    if (currentUser) {
+      void syncStudyDeckToCloud(currentUser.uid, stampedDeck)
+        .then(() => markDeckSyncStatusInDb('study', stampedDeck.id, scope, false))
+        .catch(() => {
+          warnSyncPausedOnce(
+            'Cloud sync failed — deck is safely saved locally and will retry later.'
+          );
+        });
     }
   };
 
   const updateDeckById = (deckId: string, updater: (deck: StudyDeck) => StudyDeck) => {
+    const scope = activeScopeRef.current;
+    const currentUser = userRef.current;
     setDecks((prev) => {
-      let changedDeck: StudyDeck | null = null;
+      let changedDeck = null as StudyDeck | null;
       const next = prev.map((d) => {
         if (d.id !== deckId) return d;
-        changedDeck = updater(d);
+        changedDeck = {
+          ...updater(d),
+          updatedAt: new Date().toISOString(),
+        };
         return changedDeck;
       });
       decksRef.current = next;
       if (changedDeck) {
-        void saveDeckToDb(changedDeck);
-        if (userRef.current) {
-          void syncStudyDeckToCloud(userRef.current.uid, changedDeck).catch(() => {});
+        const deckToPersist = changedDeck;
+        void saveDeckToDb(deckToPersist, scope, { syncPending: true });
+        if (currentUser) {
+          void syncStudyDeckToCloud(currentUser.uid, deckToPersist)
+            .then(() => markDeckSyncStatusInDb('study', deckToPersist.id, scope, false))
+            .catch(() => {
+              warnSyncPausedOnce(
+                'Cloud sync failed — changes are safely saved locally and queued for sync.'
+              );
+            });
         }
       }
       return next;
@@ -563,8 +819,10 @@ export default function App() {
         formData.append('customTitle', task.customTitle);
       }
 
+      const authHeaders = await getOptionalAuthHeaders();
       const response = await fetch('/api/extract-batch', {
         method: 'POST',
+        headers: authHeaders,
         body: formData,
         credentials: 'include',
         redirect: 'manual',
@@ -626,7 +884,9 @@ export default function App() {
                   ? 35
                   : undefined,
             quotaScope:
-              errData?.quotaScope === 'daily' || errData?.quotaScope === 'minute'
+              errData?.quotaScope === 'daily' ||
+              errData?.quotaScope === 'minute' ||
+              errData?.quotaScope === 'concurrency'
                 ? errData.quotaScope
                 : response.status === 429
                   ? 'minute'
@@ -685,6 +945,68 @@ export default function App() {
     }
   };
 
+  const flushSliceResultToDeck = (
+    task: BatchTask,
+    result: SliceExtractResult,
+    coveredPages: number[]
+  ) => {
+    updateDeckById(task.targetDeckId, (deck) => {
+      const mergedTopics = Array.from(
+        new Set([...deck.keyTopics, ...result.keyTopics])
+      ).filter(Boolean);
+
+      const shouldUpdateTitle =
+        !task.customTitle &&
+        deck.flashcards.length === 0 &&
+        Boolean(result.title) &&
+        !deck.isSample;
+
+      const shouldUpdateSubject =
+        (deck.subject === 'Extracting...' || deck.subject === 'Medical Sciences') &&
+        Boolean(result.subject);
+
+      const shouldUpdateSummary = !deck.summary && Boolean(result.summary);
+
+      return {
+        ...deck,
+        title: shouldUpdateTitle ? result.title : deck.title,
+        subject: shouldUpdateSubject ? result.subject : deck.subject,
+        summary: shouldUpdateSummary ? result.summary : deck.summary,
+        keyTopics: mergedTopics,
+        flashcards: [...deck.flashcards, ...result.flashcards],
+        qaItems: [...deck.qaItems, ...result.qaItems],
+        mcqs: [...deck.mcqs, ...result.mcqs],
+        topicRecalls: [
+          ...(deck.topicRecalls ?? []),
+          ...result.topicRecalls.filter(
+            (tr) =>
+              !(deck.topicRecalls ?? []).some(
+                (existing) => existing.topic.toLowerCase() === tr.topic.toLowerCase()
+              )
+          ),
+        ],
+        sourceFiles: mergeSourceCoverage(
+          deck.sourceFiles,
+          task.fileName,
+          task.totalFilePages,
+          coveredPages
+        ),
+      };
+    });
+
+    setActiveJob((prev) =>
+      prev
+        ? {
+            ...prev,
+            completedPages: prev.completedPages + coveredPages.length,
+            cardsAdded: prev.cardsAdded + result.flashcards.length,
+            qaAdded: prev.qaAdded + result.qaItems.length,
+            mcqsAdded: prev.mcqsAdded + result.mcqs.length,
+          }
+        : prev
+    );
+  };
+
   /**
    * Uploads a page slice with automatic rate-limit cooldown retries AND automatic
    * halving if a slice is too dense (JSON truncation / timeout / payload cap).
@@ -712,30 +1034,44 @@ export default function App() {
         subject: '',
         summary: '',
       };
+      const savedParts: Array<{ res: SliceExtractResult; pages: number[] }> = [];
       for (let sIdx = 0; sIdx < adaptiveSlices.length; sIdx++) {
         const sub = adaptiveSlices[sIdx];
-        const canContinue = await waitWhilePaused(runId);
-        if (!canContinue) throw new BatchFetchError('Stopped', { status: 499, retryable: false });
-        const part = await extractSliceResilient(
-          srcDoc,
-          sub.pages,
-          task,
-          density,
-          focus,
-          runId
-        );
-        combined.flashcards.push(...part.flashcards);
-        combined.qaItems.push(...part.qaItems);
-        combined.mcqs.push(...part.mcqs);
-        combined.topicRecalls.push(...part.topicRecalls);
-        combined.keyTopics.push(...part.keyTopics);
-        if (!combined.title && part.title) combined.title = part.title;
-        if (!combined.subject && part.subject) combined.subject = part.subject;
-        if (!combined.summary && part.summary) combined.summary = part.summary;
-        if (part.modelLabel) combined.modelLabel = part.modelLabel;
-        if (sIdx + 1 < adaptiveSlices.length) {
-          const ok = await waitAdaptivePacingGap(runId);
-          if (!ok) throw new BatchFetchError('Stopped', { status: 499, retryable: false });
+        try {
+          const canContinue = await waitWhilePaused(runId);
+          if (!canContinue) throw new BatchFetchError('Stopped', { status: 499, retryable: false });
+          const part = await extractSliceResilient(
+            srcDoc,
+            sub.pages,
+            task,
+            density,
+            focus,
+            runId
+          );
+          savedParts.push({ res: part, pages: sub.pages });
+          combined.flashcards.push(...part.flashcards);
+          combined.qaItems.push(...part.qaItems);
+          combined.mcqs.push(...part.mcqs);
+          combined.topicRecalls.push(...part.topicRecalls);
+          combined.keyTopics.push(...part.keyTopics);
+          if (!combined.title && part.title) combined.title = part.title;
+          if (!combined.subject && part.subject) combined.subject = part.subject;
+          if (!combined.summary && part.summary) combined.summary = part.summary;
+          if (part.modelLabel) combined.modelLabel = part.modelLabel;
+          if (sIdx + 1 < adaptiveSlices.length) {
+            const ok = await waitAdaptivePacingGap(runId);
+            if (!ok) throw new BatchFetchError('Stopped', { status: 499, retryable: false });
+          }
+        } catch (subErr: unknown) {
+          for (const saved of savedParts) {
+            flushSliceResultToDeck(task, saved.res, saved.pages);
+          }
+          const remaining = [
+            ...(subErr instanceof PartialSliceError ? subErr.remainingPages : sub.pages),
+            ...adaptiveSlices.slice(sIdx + 1).flatMap((s) => s.pages),
+          ];
+          const msg = subErr instanceof Error ? subErr.message : 'Batch extraction failed.';
+          throw new PartialSliceError(msg, remaining);
         }
       }
       return combined;
@@ -887,9 +1223,13 @@ export default function App() {
 
           rateLimitWaits += 1;
           const serverWait = batchErr.retryAfterSeconds ?? 35;
-          // On a second consecutive 429 on the same slice, wait a full 64s rolling minute window
+          // Concurrency 429 uses short backoff; per-minute 429 waits out rolling window
           const waitSec =
-            rateLimitWaits >= 2 ? Math.max(64, serverWait) : Math.max(25, serverWait);
+            batchErr.quotaScope === 'concurrency'
+              ? Math.max(3, Math.min(15, serverWait))
+              : rateLimitWaits >= 2
+                ? Math.max(64, serverWait)
+                : Math.max(25, serverWait);
           const resumed = await waitWithCountdown(
             waitSec,
             `Switching to another free model on pp. ${rangeText}`,
@@ -922,27 +1262,35 @@ export default function App() {
             focus,
             runId
           );
-          const ok = await waitAdaptivePacingGap(runId);
-          if (!ok) throw new BatchFetchError('Stopped', { status: 499, retryable: false });
-          const rightRes = await extractSliceResilient(
-            srcDoc,
-            rightPages,
-            task,
-            density,
-            focus,
-            runId
-          );
-          return {
-            flashcards: [...leftRes.flashcards, ...rightRes.flashcards],
-            qaItems: [...leftRes.qaItems, ...rightRes.qaItems],
-            mcqs: [...leftRes.mcqs, ...rightRes.mcqs],
-            topicRecalls: [...leftRes.topicRecalls, ...rightRes.topicRecalls],
-            keyTopics: [...leftRes.keyTopics, ...rightRes.keyTopics],
-            title: leftRes.title || rightRes.title,
-            subject: leftRes.subject || rightRes.subject,
-            summary: leftRes.summary || rightRes.summary,
-            modelLabel: rightRes.modelLabel || leftRes.modelLabel,
-          };
+          try {
+            const ok = await waitAdaptivePacingGap(runId);
+            if (!ok) throw new BatchFetchError('Stopped', { status: 499, retryable: false });
+            const rightRes = await extractSliceResilient(
+              srcDoc,
+              rightPages,
+              task,
+              density,
+              focus,
+              runId
+            );
+            return {
+              flashcards: [...leftRes.flashcards, ...rightRes.flashcards],
+              qaItems: [...leftRes.qaItems, ...rightRes.qaItems],
+              mcqs: [...leftRes.mcqs, ...rightRes.mcqs],
+              topicRecalls: [...leftRes.topicRecalls, ...rightRes.topicRecalls],
+              keyTopics: [...leftRes.keyTopics, ...rightRes.keyTopics],
+              title: leftRes.title || rightRes.title,
+              subject: leftRes.subject || rightRes.subject,
+              summary: leftRes.summary || rightRes.summary,
+              modelLabel: rightRes.modelLabel || leftRes.modelLabel,
+            };
+          } catch (rightErr: unknown) {
+            flushSliceResultToDeck(task, leftRes, leftPages);
+            const remainingPages =
+              rightErr instanceof PartialSliceError ? rightErr.remainingPages : rightPages;
+            const msg = rightErr instanceof Error ? rightErr.message : 'Batch extraction failed.';
+            throw new PartialSliceError(msg, remainingPages);
+          }
         }
 
         // Non-429 transient errors (503 / 500 / network blip)
@@ -1007,59 +1355,13 @@ export default function App() {
         );
 
         // Stream extracted items directly into the target deck & persist atomically to IndexedDB
-        updateDeckById(task.targetDeckId, (deck) => {
-          const mergedTopics = Array.from(
-            new Set([...deck.keyTopics, ...result.keyTopics])
-          ).filter(Boolean);
-
-          const shouldUpdateTitle =
-            !task.customTitle &&
-            deck.flashcards.length === 0 &&
-            Boolean(result.title) &&
-            !deck.isSample;
-
-          const shouldUpdateSubject =
-            (deck.subject === 'Extracting...' || deck.subject === 'Medical Sciences') &&
-            Boolean(result.subject);
-
-          const shouldUpdateSummary = !deck.summary && Boolean(result.summary);
-
-          return {
-            ...deck,
-            title: shouldUpdateTitle ? result.title : deck.title,
-            subject: shouldUpdateSubject ? result.subject : deck.subject,
-            summary: shouldUpdateSummary ? result.summary : deck.summary,
-            keyTopics: mergedTopics,
-            flashcards: [...deck.flashcards, ...result.flashcards],
-            qaItems: [...deck.qaItems, ...result.qaItems],
-            mcqs: [...deck.mcqs, ...result.mcqs],
-            topicRecalls: [
-              ...(deck.topicRecalls ?? []),
-              ...result.topicRecalls.filter(
-                (tr) =>
-                  !(deck.topicRecalls ?? []).some(
-                    (existing) => existing.topic.toLowerCase() === tr.topic.toLowerCase()
-                  )
-              ),
-            ],
-            sourceFiles: mergeSourceCoverage(
-              deck.sourceFiles,
-              task.fileName,
-              task.totalFilePages,
-              task.pages
-            ),
-          };
-        });
+        flushSliceResultToDeck(task, result, task.pages);
 
         setActiveJob((prev) =>
           prev
             ? {
                 ...prev,
                 completedBatches: prev.completedBatches + 1,
-                completedPages: prev.completedPages + task.pages.length,
-                cardsAdded: prev.cardsAdded + result.flashcards.length,
-                qaAdded: prev.qaAdded + result.qaItems.length,
-                mcqsAdded: prev.mcqsAdded + result.mcqs.length,
               }
             : prev
         );
@@ -1078,7 +1380,7 @@ export default function App() {
           batchId: task.batchId,
           fileId: task.fileId,
           fileName: task.fileName,
-          pages: task.pages,
+          pages: err instanceof PartialSliceError ? err.remainingPages : task.pages,
           targetDeckId: task.targetDeckId,
           error: message,
         };
@@ -1399,14 +1701,21 @@ export default function App() {
   };
 
   const handleDeleteDeck = (id: string) => {
+    const scope = activeScopeRef.current;
     setDecks((prev) => {
       const next = prev.filter((d) => d.id !== id);
       decksRef.current = next;
       return next;
     });
-    void deleteDeckFromDb(id);
+    void deleteDeckFromDb(id, scope);
     if (userRef.current) {
-      void deleteStudyDeckFromCloud(userRef.current.uid, id).catch(() => {});
+      void deleteStudyDeckFromCloud(userRef.current.uid, id).catch(() => {
+        const pending = loadPendingDeletes(scope);
+        if (!pending.study.includes(id)) {
+          pending.study.push(id);
+          savePendingDeletes(scope, pending);
+        }
+      });
     }
     if (activeDeckId === id) {
       const remaining = decks.filter((d) => d.id !== id);
@@ -1517,11 +1826,12 @@ export default function App() {
     if (!activeDeck || isExpanding) return;
     setIsExpanding(true);
     try {
+      const authHeaders = await getOptionalAuthHeaders();
       const response = await fetch('/api/generate-more', {
         method: 'POST',
         credentials: 'include',
         redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           title: activeDeck.title,
           subject: activeDeck.subject,
@@ -1572,9 +1882,10 @@ export default function App() {
         ...activeDeck.flashcards.slice(0, 25).map((c) => `${c.topic}: ${c.front} -> ${c.back}`),
         ...activeDeck.qaItems.slice(0, 15).map((q) => `${q.topic}: ${q.question} -> ${q.answer}`),
       ];
+      const authHeaders = await getOptionalAuthHeaders();
       const res = await fetch('/api/topic-recall', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           title: activeDeck.title,
           subject: activeDeck.subject,
@@ -1603,14 +1914,20 @@ export default function App() {
   };
 
   const handleSaveAnkiDeck = (saved: SavedAnkiDeck) => {
+    const scope = activeScopeRef.current;
+    const currentUser = userRef.current;
     setSavedAnkiDecks((prev) => {
       const next = [saved, ...prev.filter((d) => d.id !== saved.id)];
       ankiDecksRef.current = next;
       return next;
     });
-    void saveAnkiDeckToDb(saved);
-    if (userRef.current) {
-      void syncAnkiDeckToCloud(userRef.current.uid, saved).catch(() => {});
+    void saveAnkiDeckToDb(saved, scope, { syncPending: true });
+    if (currentUser) {
+      void syncAnkiDeckToCloud(currentUser.uid, saved)
+        .then(() => markDeckSyncStatusInDb('anki', saved.id, scope, false))
+        .catch(() => {
+          warnSyncPausedOnce('Cloud sync failed — Anki deck saved locally and queued for sync.');
+        });
     }
     setActiveAnkiDeckId(saved.id);
     notify(`Saved Anki deck "${saved.deckName}" (${saved.cards.length} cards).`);
@@ -1623,14 +1940,21 @@ export default function App() {
   };
 
   const handleDeleteAnkiDeck = (deckId: string) => {
+    const scope = activeScopeRef.current;
     setSavedAnkiDecks((prev) => {
       const next = prev.filter((d) => d.id !== deckId);
       ankiDecksRef.current = next;
       return next;
     });
-    void deleteAnkiDeckFromDb(deckId);
+    void deleteAnkiDeckFromDb(deckId, scope);
     if (userRef.current) {
-      void deleteAnkiDeckFromCloud(userRef.current.uid, deckId).catch(() => {});
+      void deleteAnkiDeckFromCloud(userRef.current.uid, deckId).catch(() => {
+        const pending = loadPendingDeletes(scope);
+        if (!pending.anki.includes(deckId)) {
+          pending.anki.push(deckId);
+          savePendingDeletes(scope, pending);
+        }
+      });
     }
     if (activeAnkiDeckId === deckId) {
       setActiveAnkiDeckId(null);
@@ -1641,8 +1965,58 @@ export default function App() {
   const handleSignOut = async () => {
     const services = getFirebaseServices();
     if (!services) return;
+    const activeUid = services.auth.currentUser?.uid || userRef.current?.uid || null;
+    const prevScope = getStorageScope(activeUid);
+
+    // Best-effort bounded flush of unsynced decks before revoking session;
+    // never block Sign Out if Firestore is offline or retrying.
+    if (activeUid && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      const unsynced = await getUnsyncedDecksForScope(prevScope);
+      if (unsynced.totalUnsynced > 0) {
+        const flushPromise = Promise.allSettled([
+          ...unsynced.studyDecks.map(async (d) => {
+            await syncStudyDeckToCloud(activeUid, d);
+            await markDeckSyncStatusInDb('study', d.id, prevScope, false);
+          }),
+          ...unsynced.ankiDecks.map(async (a) => {
+            await syncAnkiDeckToCloud(activeUid, a);
+            await markDeckSyncStatusInDb('anki', a.id, prevScope, false);
+          }),
+        ]);
+        await Promise.race([
+          flushPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 750)),
+        ]);
+      }
+    }
+
+    userInitiatedSignOutRef.current = true;
     await signOut(services.auth);
-    notify('Signed out. Local library remains cached on this device.');
+    activeScopeRef.current = GUEST_STORAGE_SCOPE;
+    setDecks([]);
+    decksRef.current = [];
+    setSavedAnkiDecks([]);
+    ankiDecksRef.current = [];
+    setActiveDeckId(null);
+    setActiveAnkiDeckId(null);
+    setAppendTargetDeckId(null);
+    setShowAnkiCreator(false);
+    setIsAdmin(false);
+
+    // Clear ONLY already-synced cache; preserve unsynced study materials safely under prevScope
+    const { preservedUnsyncedCount } = await clearSyncedDecksForScope(prevScope);
+    try {
+      localStorage.removeItem(ACTIVE_UID_KEY);
+    } catch {
+      // Ignore
+    }
+    if (preservedUnsyncedCount > 0) {
+      notify(
+        `Signed out. ${preservedUnsyncedCount} unsynced deck(s) remain safely preserved offline for your account.`
+      );
+    } else {
+      notify('Signed out and cleared account decks from this device.');
+    }
   };
 
   const showingUploadScreen = !activeDeck || appendTargetDeckId !== null;
@@ -1721,14 +2095,14 @@ export default function App() {
               activeDeck.mcqs.filter((m) => m.starred).length;
 
             return (
-              <nav aria-label="Study modes" className="hidden md:flex items-center gap-6">
+              <nav aria-label="Study modes" className="hidden lg:flex items-center gap-5">
                 {(
                   [
                     { id: 'flashcards', label: 'Flashcards', count: activeDeck.flashcards.length },
                     { id: 'qa', label: 'Q&A Bank', count: activeDeck.qaItems.length },
                     { id: 'mcq', label: 'Practice MCQs', count: activeDeck.mcqs.length },
                     { id: 'topics', label: 'Topics', count: activeDeck.topicRecalls?.length ?? 0 },
-                    { id: 'marked', label: '★ Marked Vault', count: markedCount, isMarked: true },
+                    { id: 'marked', label: 'Marked Vault', count: markedCount, isMarked: true },
                   ] as const
                 ).map((tab) => {
                   const isActive = studyMode === tab.id;
@@ -1736,7 +2110,11 @@ export default function App() {
                     <button
                       key={tab.id}
                       type="button"
-                      onClick={() => setStudyMode(tab.id)}
+                      onClick={() => {
+                        if (tab.id !== 'flashcards') setDrillMarkedFlashcards(false);
+                        if (tab.id !== 'mcq') setDrillMarkedMcqs(false);
+                        setStudyMode(tab.id);
+                      }}
                       className={`relative flex h-16 items-center gap-1.5 text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                         isActive
                           ? 'text-sky-700 dark:text-sky-400 font-semibold'
@@ -1798,7 +2176,7 @@ export default function App() {
             activeDeck.mcqs.filter((m) => m.starred).length;
 
           return (
-            <div className="flex items-center gap-1 border-b border-slate-200 bg-white/90 backdrop-blur-xs px-2 py-2 dark:border-slate-800 dark:bg-[#111827]/90 md:hidden overflow-x-auto">
+            <div className="flex items-center gap-1 border-b border-slate-200 bg-white/90 backdrop-blur-xs px-2 py-2 dark:border-slate-800 dark:bg-[#111827]/90 lg:hidden overflow-x-auto">
               {(
                 [
                   { id: 'flashcards', label: `Flashcards (${activeDeck.flashcards.length})` },
@@ -1811,7 +2189,11 @@ export default function App() {
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setStudyMode(tab.id)}
+                  onClick={() => {
+                    if (tab.id !== 'flashcards') setDrillMarkedFlashcards(false);
+                    if (tab.id !== 'mcq') setDrillMarkedMcqs(false);
+                    setStudyMode(tab.id);
+                  }}
                   className={`flex-1 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     studyMode === tab.id
                       ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 font-semibold'
@@ -1946,6 +2328,7 @@ export default function App() {
                   cards={activeDeck.flashcards}
                   keyTopics={activeDeck.keyTopics}
                   isExpanding={isExpanding}
+                  initialFilter={drillMarkedFlashcards ? 'starred' : 'all'}
                   onRateCard={handleRateCard}
                   onToggleStar={handleToggleStar}
                   onUpdateCard={handleUpdateCard}
@@ -1972,6 +2355,7 @@ export default function App() {
                   mcqs={activeDeck.mcqs}
                   quizHistory={activeDeck.quizHistory}
                   isExpanding={isExpanding}
+                  initialMarkedOnly={drillMarkedMcqs}
                   onRecordAttempt={handleRecordQuizAttempt}
                   onExpandDeck={handleExpandDeck}
                   onToggleStarMCQ={handleToggleStarMCQ}
@@ -1999,9 +2383,11 @@ export default function App() {
                   onRateCard={handleRateCard}
                   onToggleRevisedQA={handleToggleRevised}
                   onSwitchToFlashcardsMarked={() => {
+                    setDrillMarkedFlashcards(true);
                     setStudyMode('flashcards');
                   }}
                   onSwitchToMCQMarked={() => {
+                    setDrillMarkedMcqs(true);
                     setStudyMode('mcq');
                   }}
                 />

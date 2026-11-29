@@ -177,7 +177,7 @@ export const MarkedReviewView: React.FC<MarkedReviewViewProps> = ({
       {/* Modern Filter & Search Toolbar */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         {/* Category Segmented Control */}
-        <div className="inline-flex rounded-2xl bg-slate-100 p-1.5 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800">
+        <div className="inline-flex max-w-full flex-wrap gap-1 rounded-2xl bg-slate-100 p-1.5 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800">
           {(
             [
               { id: 'all', label: 'All Marked', count: totalMarkedCount },
@@ -348,7 +348,7 @@ export const MarkedReviewView: React.FC<MarkedReviewViewProps> = ({
                   </div>
 
                   {/* Actions footer */}
-                  <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800/80">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800/80">
                     <button
                       type="button"
                       onClick={() => toggleFlip(card.id)}

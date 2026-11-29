@@ -4,8 +4,19 @@ import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  cert,
+  deleteApp,
+  getApps,
+  initializeApp,
+  type App as FirebaseAdminApp,
+  type ServiceAccount,
+} from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,8 +27,760 @@ const MAX_TEXT_CHARS = 180_000;
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
 
+// Security guard: never allow Firebase Emulator env vars to remain active in production
+if (process.env.NODE_ENV === 'production') {
+  if (
+    process.env.FIREBASE_AUTH_EMULATOR_HOST ||
+    process.env.FIRESTORE_EMULATOR_HOST ||
+    process.env.ALLOW_FIREBASE_EMULATOR === 'true'
+  ) {
+    console.error(
+      '[CliniDeck SECURITY] Firebase Emulator flags detected in production; disabling emulator mode.'
+    );
+    delete process.env.FIREBASE_AUTH_EMULATOR_HOST;
+    delete process.env.FIRESTORE_EMULATOR_HOST;
+    delete process.env.ALLOW_FIREBASE_EMULATOR;
+  }
+}
+
 const app = express();
+
+export function resolveTrustProxyConfig(
+  trustProxyRaw = process.env.TRUST_PROXY || '',
+  nodeEnv = process.env.NODE_ENV || ''
+): boolean | number | string {
+  const normalized = trustProxyRaw.trim().toLowerCase();
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  if (/^\d+$/.test(normalized)) {
+    return Number.parseInt(normalized, 10);
+  }
+  if (normalized === 'loopback' || normalized === 'linklocal' || normalized === 'uniquelocal') {
+    return normalized;
+  }
+  if (normalized === 'true') {
+    console.warn(
+      '[CliniDeck SECURITY] TRUST_PROXY=true is unsafe against X-Forwarded-For spoofing; clamping to 1 hop.'
+    );
+    return 1;
+  }
+  return nodeEnv === 'production' ? 1 : false;
+}
+
+app.set('trust proxy', resolveTrustProxyConfig());
+
 app.use(express.json({ limit: '4mb' }));
+
+// Baseline security headers
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Sliding-window rate limiter factory with bounded memory cleanup & hard cap
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+const aiRateLimitMap = new Map<string, number[]>();
+const adminRateLimitMap = new Map<string, number[]>();
+
+function sweepRateLimitStore(store: Map<string, number[]>, now: number) {
+  for (const [key, list] of store.entries()) {
+    const active = list.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    if (active.length === 0) {
+      store.delete(key);
+    } else {
+      store.set(key, active);
+    }
+  }
+  // Hard cap against high-cardinality IP/key floods within a single 60s window
+  while (store.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.delete(oldestKey);
+  }
+}
+
+// Background sweep so idle entries do not linger indefinitely
+const rateLimitSweepTimer = setInterval(() => {
+  const now = Date.now();
+  sweepRateLimitStore(aiRateLimitMap, now);
+  sweepRateLimitStore(adminRateLimitMap, now);
+}, RATE_LIMIT_WINDOW_MS);
+rateLimitSweepTimer.unref();
+
+interface AuthenticatedRequest extends Request {
+  authPayload?: Record<string, unknown>;
+  isAuthenticatedAiCaller?: boolean;
+}
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function createSlidingWindowRateLimiter(
+  store: Map<string, number[]>,
+  getLimit: (req: AuthenticatedRequest) => number,
+  errorMessage: string,
+  getKey: (req: AuthenticatedRequest) => string = (req) => getClientIp(req)
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const authReq = req as AuthenticatedRequest;
+    const bucketKey = getKey(authReq);
+    const now = Date.now();
+    const limit = Math.max(1, getLimit(authReq));
+
+    if (store.size > 500) {
+      sweepRateLimitStore(store, now);
+    }
+
+    const timestamps = (store.get(bucketKey) || []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    res.setHeader('X-RateLimit-Limit', String(limit));
+
+    if (timestamps.length >= limit) {
+      const oldest = timestamps[0] ?? now;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000)
+      );
+      store.set(bucketKey, timestamps);
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: errorMessage,
+        retryable: true,
+        retryAfterSeconds,
+        quotaScope: 'minute',
+      });
+      return;
+    }
+
+    timestamps.push(now);
+    store.set(bucketKey, timestamps);
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - timestamps.length)));
+    next();
+  };
+}
+
+const aiRateLimiter = createSlidingWindowRateLimiter(
+  aiRateLimitMap,
+  (req) => {
+    if (req.isAuthenticatedAiCaller) {
+      const parsed = Number.parseInt(process.env.AI_RATE_LIMIT_PER_MIN || '60', 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 60;
+    }
+    const guestParsed = Number.parseInt(
+      process.env.AI_GUEST_RATE_LIMIT_PER_MIN || process.env.AI_RATE_LIMIT_PER_MIN || '25',
+      10
+    );
+    return Number.isFinite(guestParsed) && guestParsed > 0 ? guestParsed : 25;
+  },
+  'Too many extraction requests from this client — retrying shortly.',
+  (req) => {
+    const uid = typeof req.authPayload?.sub === 'string' ? req.authPayload.sub : '';
+    return uid ? `uid:${uid}` : `guest:${getClientIp(req)}`;
+  }
+);
+
+const adminRateLimiter = createSlidingWindowRateLimiter(
+  adminRateLimitMap,
+  () => {
+    const parsed = Number.parseInt(process.env.ADMIN_RATE_LIMIT_PER_MIN || '30', 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 30;
+  },
+  'Too many admin requests from this client — please wait shortly.'
+);
+
+// Global & per-client concurrent AI request limiter to prevent resource exhaustion.
+let aiConcurrentInFlight = 0;
+const aiClientInFlightMap = new Map<string, number>();
+
+function getPositiveIntEnv(name: string, fallback: number): number {
+  const parsed = Number.parseInt(process.env[name] || String(fallback), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function aiConcurrencyLimiter(req: Request, res: Response, next: NextFunction) {
+  const authReq = req as AuthenticatedRequest;
+  const maxGlobal = getPositiveIntEnv('AI_MAX_CONCURRENT', 8);
+  const maxPerClient = authReq.isAuthenticatedAiCaller
+    ? getPositiveIntEnv('AI_USER_MAX_CONCURRENT', 4)
+    : getPositiveIntEnv('AI_GUEST_MAX_CONCURRENT', 2);
+  const uid = typeof authReq.authPayload?.sub === 'string' ? authReq.authPayload.sub : '';
+  const clientKey = uid ? `uid:${uid}` : `guest:${getClientIp(req)}`;
+  const clientInFlight = aiClientInFlightMap.get(clientKey) ?? 0;
+
+  if (aiConcurrentInFlight >= maxGlobal || clientInFlight >= maxPerClient) {
+    res.setHeader('Retry-After', '5');
+    res.status(429).json({
+      error:
+        clientInFlight >= maxPerClient
+          ? 'Too many simultaneous AI requests from your session — please wait a moment.'
+          : 'Server is at capacity processing AI requests — please retry shortly.',
+      retryable: true,
+      retryAfterSeconds: 5,
+      quotaScope: 'concurrency',
+    });
+    return;
+  }
+
+  aiConcurrentInFlight += 1;
+  aiClientInFlightMap.set(clientKey, clientInFlight + 1);
+
+  let released = false;
+  const cleanup = () => {
+    if (released) return;
+    released = true;
+    aiConcurrentInFlight = Math.max(0, aiConcurrentInFlight - 1);
+    const cur = (aiClientInFlightMap.get(clientKey) ?? 1) - 1;
+    if (cur <= 0) {
+      aiClientInFlightMap.delete(clientKey);
+    } else {
+      aiClientInFlightMap.set(clientKey, cur);
+    }
+  };
+  const origEnd = res.end.bind(res);
+  res.end = ((...args: Parameters<Response['end']>) => {
+    cleanup();
+    return origEnd(...args);
+  }) as Response['end'];
+  res.once('finish', cleanup);
+  res.once('close', cleanup);
+  next();
+}
+
+// Firebase Admin SDK + Emulator Guard + ID Token verification
+const CLOCK_SKEW_SEC = 300;
+const CERT_REFRESH_COOLDOWN_MS = 60_000;
+const ADMIN_APP_NAME = 'clinideck-admin';
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+let lastForcedCertRefreshAt = 0;
+
+export function isFirebaseEmulatorEnabled(): boolean {
+  if (process.env.NODE_ENV === 'production') {
+    return false;
+  }
+  return (
+    process.env.ALLOW_FIREBASE_EMULATOR === 'true' &&
+    Boolean(
+      (process.env.FIREBASE_AUTH_EMULATOR_HOST || '').trim() ||
+        (process.env.FIRESTORE_EMULATOR_HOST || '').trim()
+    )
+  );
+}
+
+function getFirebaseProjectId(): string {
+  return (
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.VITE_FIREBASE_PROJECT_ID ||
+    ''
+  ).trim();
+}
+
+function parseServiceAccountFromEnv(): ServiceAccount | null {
+  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return null;
+  try {
+    const jsonText = raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+    return JSON.parse(jsonText) as ServiceAccount;
+  } catch {
+    console.warn('[CliniDeck] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON.');
+    return null;
+  }
+}
+
+function hasAdminSdkCredentials(): boolean {
+  if (parseServiceAccountFromEnv()) return true;
+  if ((process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()) return true;
+  if (process.env.K_SERVICE || process.env.GOOGLE_CLOUD_PROJECT) return true;
+  return false;
+}
+
+function getOrCreateFirebaseAdminApp(projectId: string): FirebaseAdminApp | null {
+  if (!projectId) return null;
+  const existing = getApps().find((a) => a.name === ADMIN_APP_NAME);
+  if (existing) return existing;
+
+  const serviceAccount = parseServiceAccountFromEnv();
+  if (serviceAccount) {
+    return initializeApp(
+      { credential: cert(serviceAccount), projectId },
+      ADMIN_APP_NAME
+    );
+  }
+  return initializeApp({ projectId }, ADMIN_APP_NAME);
+}
+
+let googleCertsFetcher: () => Promise<{ certs: Record<string, string>; maxAgeSec: number }> =
+  async () => {
+    const res = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+    );
+    if (!res.ok) {
+      throw new Error('Failed to fetch Google public certificates');
+    }
+    const cacheControl = res.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? Number.parseInt(maxAgeMatch[1], 10) : 3600;
+    const certs = (await res.json()) as Record<string, string>;
+    return { certs, maxAgeSec };
+  };
+
+export type RevocationStatusResult = {
+  ok: boolean;
+  reason?: 'revoked' | 'disabled' | 'not_found' | 'unavailable';
+};
+
+let tokenRevocationCheckerForTest:
+  | ((token: string, payload: Record<string, unknown>) => Promise<RevocationStatusResult>)
+  | null = null;
+
+async function fetchGoogleSecureTokenCerts(
+  forceRefresh = false
+): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedGoogleCerts && cachedGoogleCerts.expiresAt > now) {
+    return cachedGoogleCerts.certs;
+  }
+  if (forceRefresh && now - lastForcedCertRefreshAt < CERT_REFRESH_COOLDOWN_MS) {
+    if (cachedGoogleCerts) return cachedGoogleCerts.certs;
+  }
+  if (forceRefresh) {
+    lastForcedCertRefreshAt = now;
+  }
+  const { certs, maxAgeSec } = await googleCertsFetcher();
+  const ttlMs = Math.max(60, Number.isFinite(maxAgeSec) ? maxAgeSec : 3600) * 1000;
+  cachedGoogleCerts = { certs, expiresAt: now + ttlMs };
+  return certs;
+}
+
+function timingSafeSecretEqual(expected: string, provided: string): boolean {
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function validateJwtClaims(
+  payload: Record<string, unknown>,
+  projectId: string
+): boolean {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    payload.aud !== projectId ||
+    payload.iss !== `https://securetoken.google.com/${projectId}` ||
+    typeof payload.sub !== 'string' ||
+    !payload.sub.trim() ||
+    payload.sub.length > 128 ||
+    typeof payload.exp !== 'number' ||
+    !Number.isFinite(payload.exp) ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== 'number' ||
+    !Number.isFinite(payload.iat) ||
+    payload.iat > nowSec + CLOCK_SKEW_SEC ||
+    typeof payload.auth_time !== 'number' ||
+    !Number.isFinite(payload.auth_time) ||
+    payload.auth_time > nowSec + CLOCK_SKEW_SEC
+  ) {
+    return false;
+  }
+  if (
+    payload.nbf !== undefined &&
+    (typeof payload.nbf !== 'number' ||
+      !Number.isFinite(payload.nbf) ||
+      payload.nbf > nowSec + CLOCK_SKEW_SEC)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function checkTokenRevocationViaIdentityToolkit(
+  token: string,
+  payload: Record<string, unknown>,
+  emulatorAuthHost?: string
+): Promise<RevocationStatusResult> {
+  const apiKey = (
+    process.env.FIREBASE_API_KEY ||
+    process.env.VITE_FIREBASE_API_KEY ||
+    ''
+  ).trim();
+  if (!emulatorAuthHost && !apiKey) {
+    return { ok: false, reason: 'unavailable' };
+  }
+  const baseUrl = emulatorAuthHost
+    ? `http://${emulatorAuthHost}/identitytoolkit.googleapis.com/v1`
+    : 'https://identitytoolkit.googleapis.com/v1';
+  const keyParam = encodeURIComponent(apiKey || 'fake-api-key');
+
+  try {
+    const res = await fetch(`${baseUrl}/accounts:lookup?key=${keyParam}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token }),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      error?: { message?: string };
+      users?: Array<{
+        localId?: string;
+        disabled?: boolean;
+        validSince?: string;
+      }>;
+    } | null;
+
+    if (!res.ok) {
+      const errMsg = String(data?.error?.message || '').toUpperCase();
+      if (errMsg.includes('USER_DISABLED')) return { ok: false, reason: 'disabled' };
+      if (
+        errMsg.includes('TOKEN_EXPIRED') ||
+        errMsg.includes('INVALID_ID_TOKEN') ||
+        errMsg.includes('CREDENTIAL_TOO_OLD')
+      ) {
+        return { ok: false, reason: 'revoked' };
+      }
+      if (errMsg.includes('USER_NOT_FOUND')) return { ok: false, reason: 'not_found' };
+      return { ok: false, reason: 'unavailable' };
+    }
+
+    const user = data?.users?.[0];
+    if (!user || user.localId !== payload.sub) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (user.disabled === true) {
+      return { ok: false, reason: 'disabled' };
+    }
+    if (user.validSince && typeof payload.auth_time === 'number') {
+      const validSinceSec = Number.parseInt(user.validSince, 10);
+      if (Number.isFinite(validSinceSec) && payload.auth_time < validSinceSec) {
+        return { ok: false, reason: 'revoked' };
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: 'unavailable' };
+  }
+}
+
+export interface TokenVerificationResult {
+  valid: boolean;
+  payload: Record<string, unknown> | null;
+  errorCode?:
+    | 'invalid_token'
+    | 'revoked'
+    | 'disabled'
+    | 'revocation_unavailable'
+    | 'emulator_forbidden';
+  viaEmulator?: boolean;
+}
+
+async function verifyFirebaseIdTokenDetailed(
+  token: string,
+  projectId: string,
+  options: { checkRevoked?: boolean; requireRevocationCheck?: boolean } = {}
+): Promise<TokenVerificationResult> {
+  const checkRevoked = options.checkRevoked ?? false;
+  const requireRevocationCheck =
+    options.requireRevocationCheck ??
+    (process.env.NODE_ENV === 'production' ||
+      process.env.REQUIRE_ADMIN_REVOCATION_CHECK === 'true');
+
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[0] || !parts[1]) {
+      return { valid: false, payload: null, errorCode: 'invalid_token' };
+    }
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+
+    const emulatorEnabled = isFirebaseEmulatorEnabled();
+    const authEmulatorHost = emulatorEnabled
+      ? (process.env.FIREBASE_AUTH_EMULATOR_HOST || '').trim()
+      : '';
+
+    // Unsigned emulator tokens (`alg: "none"` and empty signature) are ONLY permitted
+    // when non-production emulator mode is explicitly enabled AND FIREBASE_AUTH_EMULATOR_HOST is set.
+    if (header.alg === 'none' || !sigB64) {
+      if (!authEmulatorHost) {
+        return {
+          valid: false,
+          payload: null,
+          errorCode: process.env.NODE_ENV === 'production' ? 'emulator_forbidden' : 'invalid_token',
+        };
+      }
+
+      // Use Firebase Admin SDK in explicit emulator mode (checks emulator Auth state & revocation)
+      const adminApp = getOrCreateFirebaseAdminApp(projectId);
+      if (adminApp) {
+        try {
+          const decoded = await getAdminAuth(adminApp).verifyIdToken(token, checkRevoked);
+          return {
+            valid: true,
+            payload: decoded as unknown as Record<string, unknown>,
+            viaEmulator: true,
+          };
+        } catch (err: unknown) {
+          const code = (err as { code?: string })?.code || '';
+          if (code === 'auth/id-token-revoked') {
+            return { valid: false, payload: null, errorCode: 'revoked' };
+          }
+          if (code === 'auth/user-disabled') {
+            return { valid: false, payload: null, errorCode: 'disabled' };
+          }
+          return { valid: false, payload: null, errorCode: 'invalid_token' };
+        }
+      }
+      return { valid: false, payload: null, errorCode: 'invalid_token' };
+    }
+
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid.trim()) {
+      return { valid: false, payload: null, errorCode: 'invalid_token' };
+    }
+
+    let certs = await fetchGoogleSecureTokenCerts(false);
+    let pem = certs[header.kid];
+    if (!pem) {
+      // Handle mid-window Google signing certificate rotation
+      certs = await fetchGoogleSecureTokenCerts(true);
+      pem = certs[header.kid];
+      if (!pem) return { valid: false, payload: null, errorCode: 'invalid_token' };
+    }
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const validSig = verifier.verify(pem, Buffer.from(sigB64, 'base64url'));
+    if (!validSig) {
+      return { valid: false, payload: null, errorCode: 'invalid_token' };
+    }
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (!validateJwtClaims(payload, projectId)) {
+      return { valid: false, payload: null, errorCode: 'invalid_token' };
+    }
+
+    if (checkRevoked) {
+      let status: RevocationStatusResult | null = null;
+      if (tokenRevocationCheckerForTest) {
+        status = await tokenRevocationCheckerForTest(token, payload);
+      } else if (hasAdminSdkCredentials()) {
+        const adminApp = getOrCreateFirebaseAdminApp(projectId);
+        if (adminApp) {
+          try {
+            const userRecord = await getAdminAuth(adminApp).getUser(String(payload.sub));
+            if (userRecord.disabled) {
+              status = { ok: false, reason: 'disabled' };
+            } else if (
+              userRecord.tokensValidAfterTime &&
+              typeof payload.auth_time === 'number' &&
+              payload.auth_time * 1000 < Date.parse(userRecord.tokensValidAfterTime)
+            ) {
+              status = { ok: false, reason: 'revoked' };
+            } else {
+              status = { ok: true };
+            }
+          } catch (err: unknown) {
+            const code = (err as { code?: string })?.code || '';
+            if (code === 'auth/user-not-found') {
+              status = { ok: false, reason: 'not_found' };
+            } else {
+              status = { ok: false, reason: 'unavailable' };
+            }
+          }
+        }
+      } else {
+        status = await checkTokenRevocationViaIdentityToolkit(token, payload);
+      }
+
+      if (status && !status.ok) {
+        if (status.reason === 'revoked') {
+          return { valid: false, payload: null, errorCode: 'revoked' };
+        }
+        if (status.reason === 'disabled') {
+          return { valid: false, payload: null, errorCode: 'disabled' };
+        }
+        if (status.reason === 'not_found') {
+          return { valid: false, payload: null, errorCode: 'invalid_token' };
+        }
+        if (requireRevocationCheck) {
+          return { valid: false, payload: null, errorCode: 'revocation_unavailable' };
+        }
+      }
+    }
+
+    return { valid: true, payload };
+  } catch {
+    return { valid: false, payload: null, errorCode: 'invalid_token' };
+  }
+}
+
+async function verifyFirebaseIdToken(
+  token: string,
+  projectId: string
+): Promise<Record<string, unknown> | null> {
+  const result = await verifyFirebaseIdTokenDetailed(token, projectId, {
+    checkRevoked: false,
+  });
+  return result.valid ? result.payload : null;
+}
+
+async function isAuthorizedAdminPayload(
+  payload: Record<string, unknown>,
+  token: string,
+  projectId: string
+): Promise<boolean> {
+  const uid = String(payload.sub);
+  const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : '';
+  const emailVerified = payload.email_verified === true;
+  const adminEmails = (process.env.ADMIN_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (payload.admin === true || (emailVerified && email && adminEmails.includes(email))) {
+    return true;
+  }
+
+  // Fallback: verify admins/{uid} existence via Admin SDK (if credentials/emulator) or Firestore REST
+  try {
+    const emulatorHost = isFirebaseEmulatorEnabled()
+      ? (process.env.FIRESTORE_EMULATOR_HOST || '').trim()
+      : '';
+    if (!tokenRevocationCheckerForTest && (emulatorHost || hasAdminSdkCredentials())) {
+      const adminApp = getOrCreateFirebaseAdminApp(projectId);
+      if (adminApp) {
+        const snap = await getAdminFirestore(adminApp).doc(`admins/${uid}`).get();
+        if (snap.exists) return true;
+      }
+    }
+    const firestoreBase = emulatorHost
+      ? `http://${emulatorHost}/v1`
+      : 'https://firestore.googleapis.com/v1';
+    const fsRes = await fetch(
+      `${firestoreBase}/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/admins/${encodeURIComponent(uid)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (fsRes.ok) {
+      const docJson = (await fsRes.json().catch(() => null)) as { name?: string } | null;
+      if (docJson && typeof docJson.name === 'string') {
+        return true;
+      }
+    }
+  } catch {
+    // Fall through to false
+  }
+  return false;
+}
+
+function getTokenFailureMessage(errorCode?: TokenVerificationResult['errorCode']): string {
+  switch (errorCode) {
+    case 'revoked':
+      return 'Authentication session has been revoked. Please sign in again.';
+    case 'disabled':
+      return 'This account has been disabled.';
+    case 'revocation_unavailable':
+      return 'Unable to verify token revocation status on this server.';
+    case 'emulator_forbidden':
+      return 'Emulator authentication tokens are forbidden in production.';
+    default:
+      return 'Invalid or expired authentication token.';
+  }
+}
+
+async function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
+  const adminSecret = (process.env.ADMIN_API_SECRET || '').trim();
+  const providedSecret = req.header('x-admin-secret')?.trim();
+  const isPlaceholderSecret =
+    adminSecret === 'MY_ADMIN_API_SECRET' || adminSecret === 'changeme';
+  if (
+    adminSecret &&
+    !isPlaceholderSecret &&
+    providedSecret &&
+    timingSafeSecretEqual(adminSecret, providedSecret)
+  ) {
+    next();
+    return;
+  }
+
+  const authHeader = req.header('authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    res.status(401).json({ error: 'Authentication required for admin endpoints.' });
+    return;
+  }
+
+  const projectId = getFirebaseProjectId();
+  if (!projectId) {
+    res.status(401).json({ error: 'Admin authentication is not configured on this server.' });
+    return;
+  }
+
+  const token = match[1].trim();
+  const verification = await verifyFirebaseIdTokenDetailed(token, projectId, {
+    checkRevoked: true,
+  });
+  if (!verification.valid || !verification.payload) {
+    const status = verification.errorCode === 'revocation_unavailable' ? 503 : 401;
+    res.status(status).json({ error: getTokenFailureMessage(verification.errorCode) });
+    return;
+  }
+
+  const authorized = await isAuthorizedAdminPayload(verification.payload, token, projectId);
+  if (authorized) {
+    next();
+    return;
+  }
+
+  res.status(403).json({ error: 'Forbidden: admin privileges required.' });
+}
+
+/**
+ * Protects AI endpoints while preserving explicitly designed guest mode when enabled:
+ * - If Authorization: Bearer <token> is provided, verifies the token (incl. revocation) and rejects invalid tokens (401).
+ * - If no Authorization header is provided:
+ *   - When ALLOW_GUEST_AI === 'false', rejects unauthenticated callers with 401.
+ *   - Otherwise marks caller as guest so stricter guest rate & concurrency limits apply.
+ */
+async function aiAuthOrGuestGuard(req: Request, res: Response, next: NextFunction) {
+  const authReq = req as AuthenticatedRequest;
+  const authHeader = req.header('authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+
+  if (match) {
+    const projectId = getFirebaseProjectId();
+    if (!projectId) {
+      res.status(401).json({ error: 'Authentication is not configured on this server.' });
+      return;
+    }
+    const token = match[1].trim();
+    const verification = await verifyFirebaseIdTokenDetailed(token, projectId, {
+      checkRevoked: true,
+      requireRevocationCheck: false,
+    });
+    if (!verification.valid || !verification.payload) {
+      res.status(401).json({ error: getTokenFailureMessage(verification.errorCode) });
+      return;
+    }
+    authReq.authPayload = verification.payload;
+    authReq.isAuthenticatedAiCaller = true;
+    next();
+    return;
+  }
+
+  if (process.env.ALLOW_GUEST_AI === 'false') {
+    res.status(401).json({ error: 'Sign in required to access AI extraction endpoints.' });
+    return;
+  }
+
+  authReq.isAuthenticatedAiCaller = false;
+  next();
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -37,8 +800,12 @@ function getGeminiApiKeys(): string[] {
 }
 
 let geminiKeyCursor = 0;
+let geminiClientFactoryForTest: (() => GoogleGenAI) | null = null;
 
 function getGeminiClient(keyIndex?: number): GoogleGenAI {
+  if (geminiClientFactoryForTest) {
+    return geminiClientFactoryForTest();
+  }
   const keys = getGeminiApiKeys();
   if (keys.length === 0) {
     throw new Error(
@@ -601,6 +1368,16 @@ function extractTextFromContents(contents: unknown): string | null {
     .join('\n\n');
 }
 
+function throwCoolingErrorForPool(pool: PooledModelState[], now: number): never {
+  const targetPool = pool.length > 0 ? pool : MODEL_POOL;
+  const allDaily = targetPool.every((m) => m.dailyExhaustedUntil > now);
+  const soonest = Math.min(
+    ...targetPool.map((m) => Math.max(m.cooldownUntil, m.dailyExhaustedUntil))
+  );
+  const waitSec = Math.max(5, Math.min(65, Math.ceil((soonest - now) / 1000)));
+  throw new AllModelsCoolingError(waitSec, allDaily ? 'daily' : 'minute');
+}
+
 async function generateStructuredWithPool(
   ai: GoogleGenAI,
   params: {
@@ -616,13 +1393,13 @@ async function generateStructuredWithPool(
 }> {
   const now = Date.now();
   const textOnlyPrompt = extractTextFromContents(params.contents);
+  const eligiblePool = MODEL_POOL.filter(
+    (m) => m.supportsJsonSchema !== false || textOnlyPrompt !== null
+  );
 
   // Order available models: prefer primary when ready, otherwise any unblocked model
-  const candidates = MODEL_POOL.filter(
-    (m) =>
-      m.cooldownUntil <= now &&
-      m.dailyExhaustedUntil <= now &&
-      (m.supportsJsonSchema !== false || textOnlyPrompt !== null)
+  const candidates = eligiblePool.filter(
+    (m) => m.cooldownUntil <= now && m.dailyExhaustedUntil <= now
   );
 
   if (candidates.length === 0) {
@@ -637,12 +1414,7 @@ async function generateStructuredWithPool(
         };
       }
     }
-    const allDaily = MODEL_POOL.every((m) => m.dailyExhaustedUntil > now);
-    const soonest = Math.min(
-      ...MODEL_POOL.map((m) => Math.max(m.cooldownUntil, m.dailyExhaustedUntil))
-    );
-    const waitSec = Math.max(5, Math.min(65, Math.ceil((soonest - now) / 1000)));
-    throw new AllModelsCoolingError(waitSec, allDaily ? 'daily' : 'minute');
+    throwCoolingErrorForPool(eligiblePool, now);
   }
 
   let lastNonQuotaError: unknown = null;
@@ -750,16 +1522,11 @@ async function generateStructuredWithPool(
   }
 
   const checkNow = Date.now();
-  const anyCooling = MODEL_POOL.some(
+  const anyCooling = eligiblePool.some(
     (m) => m.cooldownUntil > checkNow || m.dailyExhaustedUntil > checkNow
   );
   if (anyCooling) {
-    const allDaily = MODEL_POOL.every((m) => m.dailyExhaustedUntil > checkNow);
-    const soonest = Math.min(
-      ...MODEL_POOL.map((m) => Math.max(m.cooldownUntil, m.dailyExhaustedUntil))
-    );
-    const waitSec = Math.max(5, Math.min(65, Math.ceil((soonest - checkNow) / 1000)));
-    throw new AllModelsCoolingError(waitSec, allDaily ? 'daily' : 'minute');
+    throwCoolingErrorForPool(eligiblePool, checkNow);
   }
 
   throw lastNonQuotaError ?? new AllModelsCoolingError(25, 'minute');
@@ -929,6 +1696,16 @@ function parseGeminiJsonSafe(rawText: string): Record<string, unknown> {
   }
 }
 
+function scrubSensitiveStrings(input: string): string {
+  return input
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bAQ\.[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bgsk_[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bsk-or-[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+}
+
 function formatApiError(err: unknown): {
   status: number;
   message: string;
@@ -946,7 +1723,9 @@ function formatApiError(err: unknown): {
       quotaScope: err.quotaScope,
     };
   }
-  const msg = err instanceof Error ? err.message : 'Unexpected server error';
+  const msg = scrubSensitiveStrings(
+    err instanceof Error ? err.message : 'Unexpected server error'
+  );
   if (err instanceof SyntaxError || msg.includes('JSON')) {
     return {
       status: 502,
@@ -1017,12 +1796,85 @@ function formatApiError(err: unknown): {
   };
 }
 
+function sendFormattedAiError(res: Response, err: unknown) {
+  const formatted = formatApiError(err);
+  res.setHeader('Cache-Control', 'no-store');
+  if (typeof formatted.retryAfterSeconds === 'number' && formatted.retryAfterSeconds > 0) {
+    res.setHeader('Retry-After', String(formatted.retryAfterSeconds));
+  }
+  res.status(formatted.status).json({
+    error: formatted.message,
+    retryable: formatted.retryable ?? false,
+    retryAfterSeconds: formatted.retryAfterSeconds,
+    quotaScope: formatted.quotaScope,
+    splitRecommended: formatted.splitRecommended ?? false,
+  });
+}
+
 app.get('/api/health', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({ ok: true });
 });
 
-app.get('/api/admin/models', (_req: Request, res: Response) => {
+app.get('/api/public-config', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  // SECURITY: Only return public Firebase Web SDK config. Never expose admin emails,
+  // API keys, or any server-side secrets through this unauthenticated endpoint.
+  res.json({
+    firebase: {
+      apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '',
+      authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || '',
+      projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '',
+      storageBucket:
+        process.env.VITE_FIREBASE_STORAGE_BUCKET || process.env.FIREBASE_STORAGE_BUCKET || '',
+      messagingSenderId:
+        process.env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+        process.env.FIREBASE_MESSAGING_SENDER_ID ||
+        '',
+      appId: process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || '',
+    },
+  });
+});
+
+/**
+ * Protected admin status endpoint: requires a valid, non-revoked Firebase ID token,
+ * verifies the caller server-side, and returns { isAdmin: boolean }.
+ * Rejects unauthenticated, invalid, expired, revoked, or disabled callers with 401.
+ */
+app.get('/api/admin/status', adminRateLimiter, async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const authHeader = req.header('authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    res.status(401).json({ isAdmin: false, error: 'Authentication required.' });
+    return;
+  }
+
+  const projectId = getFirebaseProjectId();
+  if (!projectId) {
+    res.status(401).json({ isAdmin: false, error: 'Authentication is not configured on this server.' });
+    return;
+  }
+
+  const token = match[1].trim();
+  const verification = await verifyFirebaseIdTokenDetailed(token, projectId, {
+    checkRevoked: true,
+  });
+  if (!verification.valid || !verification.payload) {
+    const status = verification.errorCode === 'revocation_unavailable' ? 503 : 401;
+    res.status(status).json({
+      isAdmin: false,
+      error: getTokenFailureMessage(verification.errorCode),
+    });
+    return;
+  }
+
+  const isAdmin = await isAuthorizedAdminPayload(verification.payload, token, projectId);
+  res.json({ isAdmin });
+});
+
+app.get('/api/admin/models', adminRateLimiter, requireAdminAuth, (_req: Request, res: Response) => {
   const now = Date.now();
   res.setHeader('Cache-Control', 'no-store');
   res.json({
@@ -1047,7 +1899,7 @@ app.get('/api/admin/models', (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/admin/reset-models', (_req: Request, res: Response) => {
+app.post('/api/admin/reset-models', adminRateLimiter, requireAdminAuth, (_req: Request, res: Response) => {
   for (const m of MODEL_POOL) {
     m.cooldownUntil = 0;
     m.dailyExhaustedUntil = 0;
@@ -1063,6 +1915,9 @@ app.post('/api/admin/reset-models', (_req: Request, res: Response) => {
  */
 app.post(
   '/api/extract-batch',
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
   upload.single('file'),
   async (req: Request, res: Response) => {
     try {
@@ -1180,15 +2035,7 @@ app.post(
       });
     } catch (err: unknown) {
       console.error('[CliniDeck extract-batch error]:', err);
-      const formatted = formatApiError(err);
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(formatted.status).json({
-        error: formatted.message,
-        retryable: formatted.retryable ?? false,
-        retryAfterSeconds: formatted.retryAfterSeconds,
-        quotaScope: formatted.quotaScope,
-        splitRecommended: formatted.splitRecommended ?? false,
-      });
+      sendFormattedAiError(res, err);
     }
   }
 );
@@ -1198,6 +2045,9 @@ app.post(
  */
 app.post(
   '/api/extract',
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
   upload.single('file'),
   async (req: Request, res: Response) => {
     try {
@@ -1321,13 +2171,17 @@ app.post(
       });
     } catch (err: unknown) {
       console.error('[CliniDeck extract error]:', err);
-      const { status, message } = formatApiError(err);
-      res.status(status).json({ error: message });
+      sendFormattedAiError(res, err);
     }
   }
 );
 
-app.post('/api/generate-more', async (req: Request, res: Response) => {
+app.post(
+  '/api/generate-more',
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
+  async (req: Request, res: Response) => {
   try {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
@@ -1390,8 +2244,8 @@ app.post('/api/generate-more', async (req: Request, res: Response) => {
       mcqs: sanitized.mcqs,
     });
   } catch (err: unknown) {
-    const { status, message } = formatApiError(err);
-    res.status(status).json({ error: message });
+    console.error('[CliniDeck generate-more error]:', err);
+    sendFormattedAiError(res, err);
   }
 });
 
@@ -1445,7 +2299,13 @@ const ankiCardsResponseSchema = {
   required: ['cards', 'topicRecalls'],
 };
 
-app.post('/api/anki-cards', upload.single('file'), async (req: Request, res: Response) => {
+app.post(
+  '/api/anki-cards',
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
+  upload.single('file'),
+  async (req: Request, res: Response) => {
   try {
     const file = req.file;
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
@@ -1603,18 +2463,16 @@ app.post('/api/anki-cards', upload.single('file'), async (req: Request, res: Res
     });
   } catch (err: unknown) {
     console.error('[CliniDeck anki-cards error]:', err);
-    const formatted = formatApiError(err);
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(formatted.status).json({
-      error: formatted.message,
-      retryable: formatted.retryable ?? false,
-      retryAfterSeconds: formatted.retryAfterSeconds,
-      quotaScope: formatted.quotaScope,
-    });
+    sendFormattedAiError(res, err);
   }
 });
 
-app.post('/api/topic-recall', async (req: Request, res: Response) => {
+app.post(
+  '/api/topic-recall',
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
+  async (req: Request, res: Response) => {
   try {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
@@ -1677,8 +2535,7 @@ app.post('/api/topic-recall', async (req: Request, res: Response) => {
     res.json({ topicRecalls, modelLabel });
   } catch (err: unknown) {
     console.error('[CliniDeck topic-recall error]:', err);
-    const { status, message } = formatApiError(err);
-    res.status(status).json({ error: message });
+    sendFormattedAiError(res, err);
   }
 });
 
@@ -1785,7 +2642,86 @@ export class ErrorOverlay {}
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+export function __setGoogleCertsFetcherForTest(
+  fetcher: (() => Promise<{ certs: Record<string, string>; maxAgeSec: number }>) | null
+) {
+  cachedGoogleCerts = null;
+  lastForcedCertRefreshAt = 0;
+  if (fetcher) {
+    googleCertsFetcher = fetcher;
+  } else {
+    googleCertsFetcher = async () => {
+      const res = await fetch(
+        'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+      );
+      if (!res.ok) {
+        throw new Error('Failed to fetch Google public certificates');
+      }
+      const cacheControl = res.headers.get('cache-control') || '';
+      const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+      const maxAgeSec = maxAgeMatch ? Number.parseInt(maxAgeMatch[1], 10) : 3600;
+      const certs = (await res.json()) as Record<string, string>;
+      return { certs, maxAgeSec };
+    };
+  }
+}
+
+export function __setGeminiClientFactoryForTest(factory: (() => GoogleGenAI) | null) {
+  geminiClientFactoryForTest = factory;
+}
+
+export function __setTokenRevocationCheckerForTest(
+  checker:
+    | ((token: string, payload: Record<string, unknown>) => Promise<RevocationStatusResult>)
+    | null
+) {
+  tokenRevocationCheckerForTest = checker;
+}
+
+export async function __resetAdminAppForTest() {
+  const existing = getApps().find((a) => a.name === ADMIN_APP_NAME);
+  if (existing) {
+    await deleteApp(existing).catch(() => {});
+  }
+}
+
+export function __resetServerStateForTest() {
+  aiRateLimitMap.clear();
+  adminRateLimitMap.clear();
+  aiClientInFlightMap.clear();
+  aiConcurrentInFlight = 0;
+  cachedGoogleCerts = null;
+  lastForcedCertRefreshAt = 0;
+  tokenRevocationCheckerForTest = null;
+  for (const m of MODEL_POOL) {
+    m.cooldownUntil = 0;
+    m.dailyExhaustedUntil = 0;
+    m.consecutiveRateLimits = 0;
+  }
+}
+
+export {
+  app,
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
+  adminRateLimiter,
+  createSlidingWindowRateLimiter,
+  verifyFirebaseIdToken,
+  verifyFirebaseIdTokenDetailed,
+  requireAdminAuth,
+  parseGeminiJsonSafe,
+  sanitizeExtractedPayload,
+  formatApiError,
+  scrubSensitiveStrings,
+  aiRateLimitMap,
+  MAX_RATE_LIMIT_ENTRIES,
+  MODEL_POOL,
+};
+
+if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
