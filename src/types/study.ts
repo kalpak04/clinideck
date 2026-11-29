@@ -8,7 +8,40 @@ export type ExtractionDensity = 'standard' | 'exhaustive' | 'ultra_dense';
 
 export type MultiPdfMode = 'merge' | 'separate';
 
-export type StudyMode = 'flashcards' | 'qa' | 'mcq' | 'marked';
+export type StudyMode = 'flashcards' | 'qa' | 'mcq' | 'topics' | 'marked';
+
+export interface TopicRecallItem {
+  id: string;
+  topic: string;
+  locationOrContext: string;
+  keyFacts: string[];
+  mechanismOrFunction: string;
+  keywords: string[];
+  relatedKeywords: string[];
+  pageNumber?: string;
+}
+
+export type AnkiCardStyle = 'one_word' | 'fill_blank' | 'descriptive';
+
+export interface AnkiCardItem {
+  id: string;
+  noteType: string;
+  deckName: string;
+  front: string;
+  back: string;
+  tags: string;
+  cardStyle?: AnkiCardStyle;
+}
+
+export interface SavedAnkiDeck {
+  id: string;
+  deckName: string;
+  defaultTags: string;
+  cards: AnkiCardItem[];
+  topicRecalls: TopicRecallItem[];
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface SourceFileCoverage {
   name: string;
@@ -76,6 +109,7 @@ export interface StudyDeck {
   flashcards: Flashcard[];
   qaItems: QAItem[];
   mcqs: MCQItem[];
+  topicRecalls?: TopicRecallItem[];
   quizHistory: QuizAttempt[];
   sourceFiles?: SourceFileCoverage[];
   extractionDensity?: ExtractionDensity;

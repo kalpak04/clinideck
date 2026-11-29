@@ -1,0 +1,278 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes strict per-user isolation under
+    // `users/{userId}` with the following collections:
+    //
+    // Collection: admins/{adminUid}
+    // Document ID: Firebase Auth UID (adminUid)
+    // Purpose: Admin role registry (provisioned via Firebase Console or Admin SDK only)
+    //
+    // Collection: users/{userId}
+    // Document ID: Firebase Auth UID (userId)
+    // Fields:
+    //   - email: string (optional, valid email format, <= 254 chars)
+    //   - displayName: string (optional, 0..120 chars)
+    //   - updatedAt: string (optional, 1..64 chars) or timestamp
+    //
+    // Collection: users/{userId}/studyDecks/{deckId}
+    // Document ID: deckId (string)
+    // Fields:
+    //   - id: string (required, 1..128 chars, immutable)
+    //   - title: string (required, 1..250 chars)
+    //   - subject: string (required, 0..120 chars)
+    //   - createdAt: string (required, 1..64 chars, immutable)
+    //   - updatedAt: string (optional, 1..64 chars)
+    //   - flashcards: list (optional, <= 2000 items)
+    //   - qaItems: list (optional, <= 2000 items)
+    //   - mcqs: list (optional, <= 2000 items)
+    //   - topicRecalls: list (optional, <= 2000 items)
+    //   - keyTopics: list (optional, <= 500 items)
+    //   - quizHistory: list (optional, <= 1000 items)
+    //   - sourceFiles: list (optional, <= 200 items)
+    //   - summary: string (optional, 0..50000 chars)
+    //   - fileName: string (optional, 0..500 chars)
+    //   - extractionDensity: string (optional, 'standard' | 'exhaustive' | 'ultra_dense')
+    //   - isSample: bool (optional)
+    //
+    // Collection: users/{userId}/ankiDecks/{ankiDeckId}
+    // Document ID: ankiDeckId (string)
+    // Fields:
+    //   - id: string (required, 1..128 chars, immutable)
+    //   - deckName: string (required, 1..200 chars)
+    //   - defaultTags: string (required, 0..200 chars)
+    //   - cardCount: int (required, >= 0)
+    //   - chunkCount: int (required, >= 0)
+    //   - createdAt: string (required, 1..64 chars, immutable)
+    //   - updatedAt: string (required, 1..64 chars)
+    //   - topicRecalls: list (optional, <= 2000 items)
+    //
+    // Collection: users/{userId}/ankiDecks/{ankiDeckId}/chunks/{chunkId}
+    // Document ID: chunkId (string)
+    // Fields:
+    //   - chunkIndex: int (required, >= 0)
+    //   - cards: list (required, <= 300 items)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource based on path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user has admin privileges via custom claim or admins collection
+    function isAdmin() {
+      return isAuthenticated() &&
+        (('admin' in request.auth.token && request.auth.token.admin == true) ||
+         exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string length bounds
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate optional string field
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate optional list field with size bound
+    function isValidOptionalList(field, maxSize) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is list &&
+         request.resource.data[field].size() <= maxSize);
+    }
+
+    // Validate non-negative integer
+    function isNonNegativeInt(field) {
+      return request.resource.data[field] is int &&
+        request.resource.data[field] >= 0;
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return hasOnlyAllowedFields(['email', 'displayName', 'updatedAt']) &&
+        (!('email' in data) || isValidEmail(data.email)) &&
+        isValidOptionalString('displayName', 0, 120) &&
+        (!('updatedAt' in data) ||
+          data.updatedAt is timestamp ||
+          (data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64));
+    }
+
+    function isValidStudyDeck(data) {
+      return hasRequiredFields(['id', 'title', 'subject', 'createdAt']) &&
+        hasOnlyAllowedFields([
+          'id',
+          'title',
+          'subject',
+          'createdAt',
+          'updatedAt',
+          'flashcards',
+          'qaItems',
+          'mcqs',
+          'topicRecalls',
+          'keyTopics',
+          'quizHistory',
+          'sourceFiles',
+          'summary',
+          'fileName',
+          'extractionDensity',
+          'isSample'
+        ]) &&
+        validStringLength('id', 1, 128) &&
+        validStringLength('title', 1, 250) &&
+        validStringLength('subject', 0, 120) &&
+        validStringLength('createdAt', 1, 64) &&
+        isValidOptionalString('updatedAt', 1, 64) &&
+        isValidOptionalList('flashcards', 2000) &&
+        isValidOptionalList('qaItems', 2000) &&
+        isValidOptionalList('mcqs', 2000) &&
+        isValidOptionalList('topicRecalls', 2000) &&
+        isValidOptionalList('keyTopics', 500) &&
+        isValidOptionalList('quizHistory', 1000) &&
+        isValidOptionalList('sourceFiles', 200) &&
+        isValidOptionalString('summary', 0, 50000) &&
+        isValidOptionalString('fileName', 0, 500) &&
+        (!('extractionDensity' in data) ||
+          (data.extractionDensity is string &&
+           data.extractionDensity in ['standard', 'exhaustive', 'ultra_dense'])) &&
+        (!('isSample' in data) || data.isSample is bool);
+    }
+
+    function isValidAnkiDeck(data) {
+      return hasRequiredFields([
+          'id',
+          'deckName',
+          'defaultTags',
+          'cardCount',
+          'chunkCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id',
+          'deckName',
+          'defaultTags',
+          'cardCount',
+          'chunkCount',
+          'createdAt',
+          'updatedAt',
+          'topicRecalls'
+        ]) &&
+        validStringLength('id', 1, 128) &&
+        validStringLength('deckName', 1, 200) &&
+        validStringLength('defaultTags', 0, 200) &&
+        isNonNegativeInt('cardCount') &&
+        isNonNegativeInt('chunkCount') &&
+        validStringLength('createdAt', 1, 64) &&
+        validStringLength('updatedAt', 1, 64) &&
+        isValidOptionalList('topicRecalls', 2000);
+    }
+
+    function isValidAnkiChunk(data) {
+      return hasRequiredFields(['chunkIndex', 'cards']) &&
+        hasOnlyAllowedFields(['chunkIndex', 'cards']) &&
+        isNonNegativeInt('chunkIndex') &&
+        data.cards is list &&
+        data.cards.size() <= 300;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny at root
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Admin registry (read-only for self-check or existing admins; client writes forbidden)
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // User profile documents (contains PII: email; strict owner-only or admin access)
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if (isOwner(userId) && isValidUserProfile(request.resource.data)) || isAdmin();
+      allow update: if (isOwner(userId) && isValidUserProfile(request.resource.data)) || isAdmin();
+      allow delete: if isOwner(userId) || isAdmin();
+
+      // User study decks
+      match /studyDecks/{deckId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow create: if (isOwner(userId) && isValidStudyDeck(request.resource.data)) || isAdmin();
+        allow update: if (isOwner(userId) &&
+          isValidStudyDeck(request.resource.data) &&
+          areImmutableFieldsUnchanged(['id', 'createdAt'])) || isAdmin();
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+
+      // User Anki decks
+      match /ankiDecks/{ankiDeckId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow create: if (isOwner(userId) && isValidAnkiDeck(request.resource.data)) || isAdmin();
+        allow update: if (isOwner(userId) &&
+          isValidAnkiDeck(request.resource.data) &&
+          areImmutableFieldsUnchanged(['id', 'createdAt'])) || isAdmin();
+        allow delete: if isOwner(userId) || isAdmin();
+
+        // Chunked Anki cards subcollection
+        match /chunks/{chunkId} {
+          allow read: if isOwner(userId) || isAdmin();
+          allow create: if (isOwner(userId) && isValidAnkiChunk(request.resource.data)) || isAdmin();
+          allow update: if (isOwner(userId) && isValidAnkiChunk(request.resource.data)) || isAdmin();
+          allow delete: if isOwner(userId) || isAdmin();
+        }
+      }
+    }
+  }
+}

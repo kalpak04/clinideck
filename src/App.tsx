@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocument } from 'pdf-lib';
 import { Menu, CheckCircle2, AlertCircle, FilePlus2, Star } from 'lucide-react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import type {
   ConfidenceLevel,
   ExtractionDensity,
@@ -13,15 +14,22 @@ import type {
   QAItem,
   QueuedPdfInput,
   QuizAttempt,
+  SavedAnkiDeck,
   SourceFileCoverage,
   StudyDeck,
   StudyMode,
+  TopicRecallItem,
 } from './types/study';
 import {
+  convertStudyDeckToSavedAnkiDeck,
+  deleteAnkiDeckFromDb,
   deleteDeckFromDb,
+  isLegacyAnkiStudyDeck,
+  loadAnkiDecksFromDb,
   loadDecksFromDb,
   loadThemePreference,
   parseImportedDeckJson,
+  saveAnkiDeckToDb,
   saveDeckToDb,
   saveThemePreference,
 } from './utils/storage';
@@ -42,6 +50,23 @@ import { MCQQuizView } from './components/MCQQuizView';
 import { MarkedReviewView } from './components/MarkedReviewView';
 import { ExportMenu } from './components/ExportMenu';
 import { PrintSheet } from './components/PrintSheet';
+import { AnkiCreatorView } from './components/AnkiCreatorView';
+import { TopicsRecallView } from './components/TopicsRecallView';
+import { AuthModal } from './components/AuthModal';
+import { AdminModal } from './components/AdminModal';
+import { getFirebaseServices } from './utils/firebase';
+import {
+  checkUserIsAdmin,
+  deleteAnkiDeckFromCloud,
+  deleteStudyDeckFromCloud,
+  fetchAnkiDecksFromCloud,
+  fetchStudyDecksFromCloud,
+  mergeAnkiDecks,
+  mergeStudyDecks,
+  syncAnkiDeckToCloud,
+  syncStudyDeckToCloud,
+  upsertUserProfileInCloud,
+} from './utils/cloudSync';
 
 interface ToastState {
   type: 'info' | 'error';
@@ -69,6 +94,7 @@ interface SliceExtractResult {
   flashcards: Flashcard[];
   qaItems: QAItem[];
   mcqs: MCQItem[];
+  topicRecalls: TopicRecallItem[];
   keyTopics: string[];
   title: string;
   subject: string;
@@ -190,10 +216,21 @@ export default function App() {
   const [decksLoaded, setDecksLoaded] = useState(false);
   const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
   const [appendTargetDeckId, setAppendTargetDeckId] = useState<string | null>(null);
+  const [showAnkiCreator, setShowAnkiCreator] = useState(false);
+  const [savedAnkiDecks, setSavedAnkiDecks] = useState<SavedAnkiDeck[]>([]);
+  const [activeAnkiDeckId, setActiveAnkiDeckId] = useState<string | null>(null);
   const [studyMode, setStudyMode] = useState<StudyMode>('flashcards');
+  const [user, setUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const userRef = useRef<User | null>(null);
+  const ankiDecksRef = useRef<SavedAnkiDeck[]>([]);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isExpanding, setIsExpanding] = useState(false);
+  const [isGeneratingTopics, setIsGeneratingTopics] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [activeJob, setActiveJob] = useState<ExtractionJobProgress | null>(null);
 
@@ -225,22 +262,126 @@ export default function App() {
     decksRef.current = decks;
   }, [decks]);
 
-  // Initial load from IndexedDB (with automatic localStorage migration)
+  useEffect(() => {
+    ankiDecksRef.current = savedAnkiDecks;
+  }, [savedAnkiDecks]);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  // Initial load from IndexedDB (with automatic migration of legacy Anki decks)
   useEffect(() => {
     let mounted = true;
-    void loadDecksFromDb().then((loaded) => {
+    void (async () => {
+      const [loadedDecks, loadedAnkiDecks] = await Promise.all([
+        loadDecksFromDb(),
+        loadAnkiDecksFromDb(),
+      ]);
       if (!mounted) return;
-      setDecks(loaded);
-      decksRef.current = loaded;
-      if (loaded.length > 0) {
-        setActiveDeckId(loaded[0].id);
+
+      const regularDecks: StudyDeck[] = [];
+      const migratedAnki: SavedAnkiDeck[] = [];
+      const existingAnkiIds = new Set(loadedAnkiDecks.map((d) => d.id));
+
+      for (const d of loadedDecks) {
+        if (isLegacyAnkiStudyDeck(d)) {
+          const converted = convertStudyDeckToSavedAnkiDeck(d);
+          if (!existingAnkiIds.has(converted.id)) {
+            migratedAnki.push(converted);
+            existingAnkiIds.add(converted.id);
+            void saveAnkiDeckToDb(converted);
+          }
+          void deleteDeckFromDb(d.id);
+        } else {
+          regularDecks.push(d);
+        }
+      }
+
+      const allAnkiDecks = [...migratedAnki, ...loadedAnkiDecks].sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+
+      setDecks(regularDecks);
+      decksRef.current = regularDecks;
+      setSavedAnkiDecks(allAnkiDecks);
+
+      if (regularDecks.length > 0) {
+        setActiveDeckId(regularDecks[0].id);
+      } else if (allAnkiDecks.length > 0) {
+        setActiveAnkiDeckId(allAnkiDecks[0].id);
+        setShowAnkiCreator(true);
       }
       setDecksLoaded(true);
-    });
+    })();
     return () => {
       mounted = false;
     };
   }, []);
+
+  // Subscribe to Firebase Auth & merge/sync decks across devices
+  useEffect(() => {
+    if (!decksLoaded) return;
+    const services = getFirebaseServices();
+    if (!services) return;
+
+    const unsubscribe = onAuthStateChanged(services.auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      userRef.current = firebaseUser;
+
+      if (!firebaseUser) {
+        setIsAdmin(false);
+        return;
+      }
+
+      void (async () => {
+        setIsSyncing(true);
+        try {
+          const [adminFlag, cloudStudy, cloudAnki] = await Promise.all([
+            checkUserIsAdmin(firebaseUser.uid, firebaseUser.email),
+            fetchStudyDecksFromCloud(firebaseUser.uid),
+            fetchAnkiDecksFromCloud(firebaseUser.uid),
+          ]);
+          setIsAdmin(adminFlag);
+          void upsertUserProfileInCloud(
+            firebaseUser.uid,
+            firebaseUser.email,
+            firebaseUser.displayName
+          );
+
+          const studyMerge = mergeStudyDecks(decksRef.current, cloudStudy);
+          const ankiMerge = mergeAnkiDecks(ankiDecksRef.current, cloudAnki);
+
+          setDecks(studyMerge.merged);
+          decksRef.current = studyMerge.merged;
+          setSavedAnkiDecks(ankiMerge.merged);
+          ankiDecksRef.current = ankiMerge.merged;
+
+          for (const d of studyMerge.merged) void saveDeckToDb(d);
+          for (const a of ankiMerge.merged) void saveAnkiDeckToDb(a);
+
+          await Promise.all([
+            ...studyMerge.toUpload.map((d) => syncStudyDeckToCloud(firebaseUser.uid, d)),
+            ...ankiMerge.toUpload.map((a) => syncAnkiDeckToCloud(firebaseUser.uid, a)),
+          ]);
+
+          if (studyMerge.merged.length > 0 && !activeDeckId) {
+            setActiveDeckId(studyMerge.merged[0].id);
+          } else if (ankiMerge.merged.length > 0 && !activeAnkiDeckId && studyMerge.merged.length === 0) {
+            setActiveAnkiDeckId(ankiMerge.merged[0].id);
+            setShowAnkiCreator(true);
+          }
+        } catch (err) {
+          console.error('[CliniDeck cloud sync error]:', err);
+          notify('Cloud sync paused — working offline with local library.', 'error');
+        } finally {
+          setIsSyncing(false);
+        }
+      })();
+    });
+
+    return () => unsubscribe();
+  }, [decksLoaded]);
 
   const activeDeck = useMemo(
     () => decks.find((d) => d.id === activeDeckId) ?? null,
@@ -278,6 +419,9 @@ export default function App() {
     void saveDeckToDb(updatedDeck).then((res) => {
       if (!res.ok && res.error) notify(res.error, 'error');
     });
+    if (userRef.current) {
+      void syncStudyDeckToCloud(userRef.current.uid, updatedDeck).catch(() => {});
+    }
   };
 
   const updateDeckById = (deckId: string, updater: (deck: StudyDeck) => StudyDeck) => {
@@ -291,6 +435,9 @@ export default function App() {
       decksRef.current = next;
       if (changedDeck) {
         void saveDeckToDb(changedDeck);
+        if (userRef.current) {
+          void syncStudyDeckToCloud(userRef.current.uid, changedDeck).catch(() => {});
+        }
       }
       return next;
     });
@@ -497,6 +644,7 @@ export default function App() {
         flashcards: Array.isArray(data.flashcards) ? data.flashcards : [],
         qaItems: Array.isArray(data.qaItems) ? data.qaItems : [],
         mcqs: Array.isArray(data.mcqs) ? data.mcqs : [],
+        topicRecalls: Array.isArray(data.topicRecalls) ? data.topicRecalls : [],
         keyTopics: Array.isArray(data.keyTopics) ? data.keyTopics : [],
         title: typeof data.title === 'string' ? data.title : '',
         subject: typeof data.subject === 'string' ? data.subject : '',
@@ -558,6 +706,7 @@ export default function App() {
         flashcards: [],
         qaItems: [],
         mcqs: [],
+        topicRecalls: [],
         keyTopics: [],
         title: '',
         subject: '',
@@ -578,6 +727,7 @@ export default function App() {
         combined.flashcards.push(...part.flashcards);
         combined.qaItems.push(...part.qaItems);
         combined.mcqs.push(...part.mcqs);
+        combined.topicRecalls.push(...part.topicRecalls);
         combined.keyTopics.push(...part.keyTopics);
         if (!combined.title && part.title) combined.title = part.title;
         if (!combined.subject && part.subject) combined.subject = part.subject;
@@ -670,6 +820,7 @@ export default function App() {
               flashcards: [...leftRes.flashcards, ...rightRes.flashcards],
               qaItems: [...leftRes.qaItems, ...rightRes.qaItems],
               mcqs: [...leftRes.mcqs, ...rightRes.mcqs],
+              topicRecalls: [...leftRes.topicRecalls, ...rightRes.topicRecalls],
               keyTopics: [...leftRes.keyTopics, ...rightRes.keyTopics],
               title: leftRes.title || rightRes.title,
               subject: leftRes.subject || rightRes.subject,
@@ -741,7 +892,7 @@ export default function App() {
             rateLimitWaits >= 2 ? Math.max(64, serverWait) : Math.max(25, serverWait);
           const resumed = await waitWithCountdown(
             waitSec,
-            `Quota window cooling down on pp. ${rangeText}`,
+            `Switching to another free model on pp. ${rangeText}`,
             runId
           );
           if (!resumed) {
@@ -785,6 +936,7 @@ export default function App() {
             flashcards: [...leftRes.flashcards, ...rightRes.flashcards],
             qaItems: [...leftRes.qaItems, ...rightRes.qaItems],
             mcqs: [...leftRes.mcqs, ...rightRes.mcqs],
+            topicRecalls: [...leftRes.topicRecalls, ...rightRes.topicRecalls],
             keyTopics: [...leftRes.keyTopics, ...rightRes.keyTopics],
             title: leftRes.title || rightRes.title,
             subject: leftRes.subject || rightRes.subject,
@@ -881,6 +1033,15 @@ export default function App() {
             flashcards: [...deck.flashcards, ...result.flashcards],
             qaItems: [...deck.qaItems, ...result.qaItems],
             mcqs: [...deck.mcqs, ...result.mcqs],
+            topicRecalls: [
+              ...(deck.topicRecalls ?? []),
+              ...result.topicRecalls.filter(
+                (tr) =>
+                  !(deck.topicRecalls ?? []).some(
+                    (existing) => existing.topic.toLowerCase() === tr.topic.toLowerCase()
+                  )
+              ),
+            ],
             sourceFiles: mergeSourceCoverage(
               deck.sourceFiles,
               task.fileName,
@@ -1193,6 +1354,15 @@ export default function App() {
         flashcards: [...deck.flashcards, ...newDeck.flashcards],
         qaItems: [...deck.qaItems, ...newDeck.qaItems],
         mcqs: [...deck.mcqs, ...newDeck.mcqs],
+        topicRecalls: [
+          ...(deck.topicRecalls ?? []),
+          ...(newDeck.topicRecalls ?? []).filter(
+            (tr) =>
+              !(deck.topicRecalls ?? []).some(
+                (existing) => existing.topic.toLowerCase() === tr.topic.toLowerCase()
+              )
+          ),
+        ],
       }));
       setAppendTargetDeckId(null);
       setActiveDeckId(appendDeckId);
@@ -1235,6 +1405,9 @@ export default function App() {
       return next;
     });
     void deleteDeckFromDb(id);
+    if (userRef.current) {
+      void deleteStudyDeckFromCloud(userRef.current.uid, id).catch(() => {});
+    }
     if (activeDeckId === id) {
       const remaining = decks.filter((d) => d.id !== id);
       setActiveDeckId(remaining.length > 0 ? remaining[0].id : null);
@@ -1391,6 +1564,87 @@ export default function App() {
     }
   };
 
+  const handleGenerateTopicRecalls = async () => {
+    if (!activeDeck || isGeneratingTopics) return;
+    setIsGeneratingTopics(true);
+    try {
+      const snippets = [
+        ...activeDeck.flashcards.slice(0, 25).map((c) => `${c.topic}: ${c.front} -> ${c.back}`),
+        ...activeDeck.qaItems.slice(0, 15).map((q) => `${q.topic}: ${q.question} -> ${q.answer}`),
+      ];
+      const res = await fetch('/api/topic-recall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: activeDeck.title,
+          subject: activeDeck.subject,
+          summary: activeDeck.summary,
+          keyTopics: activeDeck.keyTopics,
+          snippets,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data?.error === 'string' ? data.error : 'Failed to generate topic sheets.');
+      }
+      const topicRecalls: TopicRecallItem[] = Array.isArray(data.topicRecalls)
+        ? data.topicRecalls
+        : [];
+      updateDeckById(activeDeck.id, (deck) => ({
+        ...deck,
+        topicRecalls,
+      }));
+      notify(`Generated ${topicRecalls.length} topic recall sheets.`);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Failed to generate topic sheets.', 'error');
+    } finally {
+      setIsGeneratingTopics(false);
+    }
+  };
+
+  const handleSaveAnkiDeck = (saved: SavedAnkiDeck) => {
+    setSavedAnkiDecks((prev) => {
+      const next = [saved, ...prev.filter((d) => d.id !== saved.id)];
+      ankiDecksRef.current = next;
+      return next;
+    });
+    void saveAnkiDeckToDb(saved);
+    if (userRef.current) {
+      void syncAnkiDeckToCloud(userRef.current.uid, saved).catch(() => {});
+    }
+    setActiveAnkiDeckId(saved.id);
+    notify(`Saved Anki deck "${saved.deckName}" (${saved.cards.length} cards).`);
+  };
+
+  const handleSelectAnkiDeck = (deckId: string) => {
+    setAppendTargetDeckId(null);
+    setActiveAnkiDeckId(deckId);
+    setShowAnkiCreator(true);
+  };
+
+  const handleDeleteAnkiDeck = (deckId: string) => {
+    setSavedAnkiDecks((prev) => {
+      const next = prev.filter((d) => d.id !== deckId);
+      ankiDecksRef.current = next;
+      return next;
+    });
+    void deleteAnkiDeckFromDb(deckId);
+    if (userRef.current) {
+      void deleteAnkiDeckFromCloud(userRef.current.uid, deckId).catch(() => {});
+    }
+    if (activeAnkiDeckId === deckId) {
+      setActiveAnkiDeckId(null);
+    }
+    notify('Deleted saved Anki deck.');
+  };
+
+  const handleSignOut = async () => {
+    const services = getFirebaseServices();
+    if (!services) return;
+    await signOut(services.auth);
+    notify('Signed out. Local library remains cached on this device.');
+  };
+
   const showingUploadScreen = !activeDeck || appendTargetDeckId !== null;
 
   return (
@@ -1398,18 +1652,36 @@ export default function App() {
       {/* Left Deck Library Sidebar */}
       <Sidebar
         decks={decks}
-        activeDeckId={showingUploadScreen ? null : activeDeckId}
+        savedAnkiDecks={savedAnkiDecks}
+        activeDeckId={showingUploadScreen || showAnkiCreator ? null : activeDeckId}
+        activeAnkiDeckId={activeAnkiDeckId}
+        isAnkiCreatorActive={showAnkiCreator}
+        userEmail={user?.email ?? null}
+        isAdmin={isAdmin}
+        isSyncing={isSyncing}
         theme={theme}
         isOpenMobile={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectDeck={(id) => {
+          setShowAnkiCreator(false);
           setAppendTargetDeckId(null);
           setActiveDeckId(id);
         }}
+        onSelectAnkiDeck={handleSelectAnkiDeck}
+        onDeleteAnkiDeck={handleDeleteAnkiDeck}
         onNewUpload={() => {
+          setShowAnkiCreator(false);
           setAppendTargetDeckId(null);
           setActiveDeckId(null);
         }}
+        onOpenAnkiCreator={() => {
+          setAppendTargetDeckId(null);
+          setActiveAnkiDeckId(null);
+          setShowAnkiCreator(true);
+        }}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        onOpenAdmin={() => setAdminModalOpen(true)}
+        onSignOut={handleSignOut}
         onDeleteDeck={handleDeleteDeck}
         onRenameDeck={handleRenameDeck}
         onImportJson={handleImportJson}
@@ -1431,16 +1703,18 @@ export default function App() {
               <Menu className="h-5 w-5" />
             </button>
             <span className="truncate font-display text-sm font-bold text-slate-900 dark:text-slate-100 sm:text-base">
-              {!showingUploadScreen && activeDeck
-                ? activeDeck.title
-                : appendTargetDeck
-                  ? `Add Pages to ${appendTargetDeck.title}`
-                  : 'Upload Medical PDFs'}
+              {showAnkiCreator
+                ? 'Anki Card Creator'
+                : !showingUploadScreen && activeDeck
+                  ? activeDeck.title
+                  : appendTargetDeck
+                    ? `Add Pages to ${appendTargetDeck.title}`
+                    : 'Upload Medical PDFs'}
             </span>
           </div>
 
           {/* Zone 2: Study Mode Navigation (when viewing a deck) */}
-          {!showingUploadScreen && activeDeck && (() => {
+          {!showAnkiCreator && !showingUploadScreen && activeDeck && (() => {
             const markedCount =
               activeDeck.flashcards.filter((c) => c.starred).length +
               activeDeck.qaItems.filter((q) => q.starred).length +
@@ -1453,6 +1727,7 @@ export default function App() {
                     { id: 'flashcards', label: 'Flashcards', count: activeDeck.flashcards.length },
                     { id: 'qa', label: 'Q&A Bank', count: activeDeck.qaItems.length },
                     { id: 'mcq', label: 'Practice MCQs', count: activeDeck.mcqs.length },
+                    { id: 'topics', label: 'Topics', count: activeDeck.topicRecalls?.length ?? 0 },
                     { id: 'marked', label: '★ Marked Vault', count: markedCount, isMarked: true },
                   ] as const
                 ).map((tab) => {
@@ -1493,7 +1768,7 @@ export default function App() {
 
           {/* Zone 3: Single Primary Action */}
           <div className="flex items-center gap-3 shrink-0">
-            {!showingUploadScreen && activeDeck ? (
+            {!showAnkiCreator && !showingUploadScreen && activeDeck ? (
               <ExportMenu deck={activeDeck} onNotify={(msg) => notify(msg)} />
             ) : (
               <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -1504,7 +1779,7 @@ export default function App() {
         </header>
 
         {/* Live Background Extraction Banner when studying a deck while pages keep streaming */}
-        {!showingUploadScreen && activeJob && (
+        {!showAnkiCreator && !showingUploadScreen && activeJob && (
           <ExtractionBanner
             job={activeJob}
             onPause={handlePauseJob}
@@ -1516,7 +1791,7 @@ export default function App() {
         )}
 
         {/* Mobile Mode Switcher */}
-        {!showingUploadScreen && activeDeck && (() => {
+        {!showAnkiCreator && !showingUploadScreen && activeDeck && (() => {
           const markedCount =
             activeDeck.flashcards.filter((c) => c.starred).length +
             activeDeck.qaItems.filter((q) => q.starred).length +
@@ -1529,6 +1804,7 @@ export default function App() {
                   { id: 'flashcards', label: `Flashcards (${activeDeck.flashcards.length})` },
                   { id: 'qa', label: `Q&A (${activeDeck.qaItems.length})` },
                   { id: 'mcq', label: `MCQs (${activeDeck.mcqs.length})` },
+                  { id: 'topics', label: `Topics (${activeDeck.topicRecalls?.length ?? 0})` },
                   { id: 'marked', label: `★ Marked (${markedCount})` },
                 ] as const
               ).map((tab) => (
@@ -1555,6 +1831,15 @@ export default function App() {
             <div className="flex h-64 items-center justify-center text-sm text-slate-500 dark:text-slate-400">
               Loading saved study decks...
             </div>
+          ) : showAnkiCreator ? (
+            <AnkiCreatorView
+              savedAnkiDecks={savedAnkiDecks}
+              activeAnkiDeckId={activeAnkiDeckId}
+              onSaveAnkiDeck={handleSaveAnkiDeck}
+              onSelectAnkiDeck={handleSelectAnkiDeck}
+              onDeleteAnkiDeck={handleDeleteAnkiDeck}
+              onNotify={(msg, type) => notify(msg, type)}
+            />
           ) : showingUploadScreen ? (
             <UploadStage
               appendTargetDeck={appendTargetDeck}
@@ -1693,6 +1978,15 @@ export default function App() {
                 />
               )}
 
+              {studyMode === 'topics' && (
+                <TopicsRecallView
+                  key={activeDeck.id}
+                  topics={activeDeck.topicRecalls ?? []}
+                  isGenerating={isGeneratingTopics}
+                  onGenerateTopics={handleGenerateTopicRecalls}
+                />
+              )}
+
               {studyMode === 'marked' && (
                 <MarkedReviewView
                   key={activeDeck.id}
@@ -1718,7 +2012,23 @@ export default function App() {
       </div>
 
       {/* Print-only Rapid Revision Handout */}
-      {!showingUploadScreen && activeDeck && <PrintSheet deck={activeDeck} />}
+      {!showAnkiCreator && !showingUploadScreen && activeDeck && <PrintSheet deck={activeDeck} />}
+
+      {/* Sign In & Cloud Sync Modal */}
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onNotify={(msg, type) => notify(msg, type)}
+      />
+
+      {/* Admin Console Modal */}
+      <AdminModal
+        isOpen={adminModalOpen}
+        userUid={user?.uid ?? null}
+        userEmail={user?.email ?? null}
+        onClose={() => setAdminModalOpen(false)}
+        onNotify={(msg, type) => notify(msg, type)}
+      />
 
       {/* Non-intrusive Toast Notification */}
       {toast && (

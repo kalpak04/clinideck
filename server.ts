@@ -27,15 +27,28 @@ const upload = multer({
   },
 });
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+function getGeminiApiKeys(): string[] {
+  const rawList = [process.env.GEMINI_API_KEY || '', process.env.GEMINI_API_KEYS || '']
+    .join(',')
+    .split(',')
+    .map((k) => k.trim())
+    .filter((k) => k.length > 0 && k !== 'MY_GEMINI_API_KEY');
+  return Array.from(new Set(rawList));
+}
+
+let geminiKeyCursor = 0;
+
+function getGeminiClient(keyIndex?: number): GoogleGenAI {
+  const keys = getGeminiApiKeys();
+  if (keys.length === 0) {
     throw new Error(
       'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.'
     );
   }
+  const idx = typeof keyIndex === 'number' ? keyIndex % keys.length : geminiKeyCursor % keys.length;
+  geminiKeyCursor = (idx + 1) % keys.length;
   return new GoogleGenAI({
-    apiKey,
+    apiKey: keys[idx],
     apiVersion: 'v1beta',
     httpOptions: {
       headers: {
@@ -166,6 +179,51 @@ const mcqItemSchema = {
   ],
 };
 
+const topicRecallItemSchema = {
+  type: Type.OBJECT,
+  properties: {
+    topic: {
+      type: Type.STRING,
+      description: 'Core concept, anatomical structure, nerve, drug, or disease name.',
+    },
+    locationOrContext: {
+      type: Type.STRING,
+      description: 'Where it is located, anatomical course/site, or primary clinical context.',
+    },
+    keyFacts: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: '3-6 concise, high-yield, fact-dense bullet points.',
+    },
+    mechanismOrFunction: {
+      type: Type.STRING,
+      description: 'How it works: physiological function, mechanism of action, or pathophysiology.',
+    },
+    keywords: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: '3-6 core active-recall trigger keywords or buzzwords.',
+    },
+    relatedKeywords: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: '3-6 related or differential concepts, nerves, drugs, or conditions.',
+    },
+    pageNumber: {
+      type: Type.STRING,
+      description: 'Optional page reference, e.g. "p. 42".',
+    },
+  },
+  required: [
+    'topic',
+    'locationOrContext',
+    'keyFacts',
+    'mechanismOrFunction',
+    'keywords',
+    'relatedKeywords',
+  ],
+};
+
 const extractionResponseSchema = {
   type: Type.OBJECT,
   properties: {
@@ -200,8 +258,13 @@ const extractionResponseSchema = {
       type: Type.ARRAY,
       items: mcqItemSchema,
     },
+    topicRecalls: {
+      type: Type.ARRAY,
+      items: topicRecallItemSchema,
+      description: 'Structured active-recall topic sheets (location/context, key facts, mechanism, keywords, related keywords) for the main topics.',
+    },
   },
-  required: ['title', 'subject', 'summary', 'keyTopics', 'flashcards', 'qaItems', 'mcqs'],
+  required: ['title', 'subject', 'summary', 'keyTopics', 'flashcards', 'qaItems', 'mcqs', 'topicRecalls'],
 };
 
 const batchResponseSchema = {
@@ -236,8 +299,13 @@ const batchResponseSchema = {
       type: Type.ARRAY,
       items: mcqItemSchema,
     },
+    topicRecalls: {
+      type: Type.ARRAY,
+      items: topicRecallItemSchema,
+      description: 'Structured active-recall topic sheets for the distinct topics on these pages.',
+    },
   },
-  required: ['title', 'subject', 'summary', 'keyTopics', 'flashcards', 'qaItems', 'mcqs'],
+  required: ['title', 'subject', 'summary', 'keyTopics', 'flashcards', 'qaItems', 'mcqs', 'topicRecalls'],
 };
 
 const additionalItemsSchema = {
@@ -323,6 +391,7 @@ interface PooledModelState {
   id: string;
   label: string;
   useLowThinking: boolean;
+  supportsJsonSchema?: boolean;
   cooldownUntil: number;
   dailyExhaustedUntil: number;
   consecutiveRateLimits: number;
@@ -349,6 +418,31 @@ const MODEL_POOL: PooledModelState[] = [
     id: 'gemini-3.1-flash-lite',
     label: 'Gemini 3.1 Flash Lite',
     useLowThinking: false,
+    cooldownUntil: 0,
+    dailyExhaustedUntil: 0,
+    consecutiveRateLimits: 0,
+  },
+  {
+    id: 'gemini-3-flash-preview',
+    label: 'Gemini 3 Flash Preview',
+    useLowThinking: false,
+    cooldownUntil: 0,
+    dailyExhaustedUntil: 0,
+    consecutiveRateLimits: 0,
+  },
+  {
+    id: 'gemini-3.1-flash-lite-preview',
+    label: 'Gemini 3.1 Flash Lite Preview',
+    useLowThinking: false,
+    cooldownUntil: 0,
+    dailyExhaustedUntil: 0,
+    consecutiveRateLimits: 0,
+  },
+  {
+    id: 'gemma-3-27b-it',
+    label: 'Gemma 3 27B (Free)',
+    useLowThinking: false,
+    supportsJsonSchema: false,
     cooldownUntil: 0,
     dailyExhaustedUntil: 0,
     consecutiveRateLimits: 0,
@@ -404,6 +498,109 @@ function isTransientOverloadError(msg: string): boolean {
  * - Throws AllModelsCoolingError with exact minimum wait seconds + quotaScope ONLY
  *   when every model in the pool is cooling down simultaneously.
  */
+async function tryExternalFreeTextProviders(
+  systemInstruction: string,
+  userText: string
+): Promise<{ text: string; modelLabel: string } | null> {
+  const providers: Array<{
+    url: string;
+    apiKey: string;
+    model: string;
+    label: string;
+    useJsonFormat: boolean;
+  }> = [];
+
+  if (process.env.GROQ_API_KEY) {
+    providers.push({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: process.env.GROQ_API_KEY,
+      model: 'openai/gpt-oss-120b',
+      label: 'Groq GPT OSS 120B (Free)',
+      useJsonFormat: true,
+    });
+    providers.push({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: process.env.GROQ_API_KEY,
+      model: 'openai/gpt-oss-20b',
+      label: 'Groq GPT OSS 20B (Free)',
+      useJsonFormat: true,
+    });
+    providers.push({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: process.env.GROQ_API_KEY,
+      model: 'llama-3.3-70b-versatile',
+      label: 'Groq Llama 3.3 70B (Free)',
+      useJsonFormat: true,
+    });
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    providers.push({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      label: 'OpenRouter Llama 3.3 70B (Free)',
+      useJsonFormat: false,
+    });
+    providers.push({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: 'qwen/qwen-2.5-72b-instruct:free',
+      label: 'OpenRouter Qwen 2.5 72B (Free)',
+      useJsonFormat: false,
+    });
+  }
+
+  for (const p of providers) {
+    try {
+      const body: Record<string, unknown> = {
+        model: p.model,
+        messages: [
+          {
+            role: 'system',
+            content: `${systemInstruction}\n\nRespond ONLY with valid JSON.`,
+          },
+          { role: 'user', content: userText },
+        ],
+        temperature: 0.2,
+      };
+      if (p.useJsonFormat) {
+        body.response_format = { type: 'json_object' };
+      }
+
+      const res = await fetch(p.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${p.apiKey}`,
+        },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = json.choices?.[0]?.message?.content?.trim();
+      if (content) {
+        return { text: content, modelLabel: p.label };
+      }
+    } catch {
+      // Try next external free provider
+    }
+  }
+  return null;
+}
+
+function extractTextFromContents(contents: unknown): string | null {
+  if (!contents || typeof contents !== 'object') return null;
+  const parts = (contents as { parts?: Array<{ text?: string; inlineData?: unknown }> }).parts;
+  if (!Array.isArray(parts)) return null;
+  if (parts.some((p) => Boolean(p.inlineData))) return null; // Binary PDF present
+  return parts
+    .map((p) => (typeof p.text === 'string' ? p.text : ''))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 async function generateStructuredWithPool(
   ai: GoogleGenAI,
   params: {
@@ -412,18 +609,34 @@ async function generateStructuredWithPool(
     responseSchema: Record<string, unknown>;
   }
 ): Promise<{
-  response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+  response: { text?: string };
   modelUsed: string;
   modelLabel: string;
+  switchedFrom?: string;
 }> {
   const now = Date.now();
+  const textOnlyPrompt = extractTextFromContents(params.contents);
 
   // Order available models: prefer primary when ready, otherwise any unblocked model
   const candidates = MODEL_POOL.filter(
-    (m) => m.cooldownUntil <= now && m.dailyExhaustedUntil <= now
+    (m) =>
+      m.cooldownUntil <= now &&
+      m.dailyExhaustedUntil <= now &&
+      (m.supportsJsonSchema !== false || textOnlyPrompt !== null)
   );
 
   if (candidates.length === 0) {
+    if (textOnlyPrompt) {
+      const ext = await tryExternalFreeTextProviders(params.systemInstruction, textOnlyPrompt);
+      if (ext) {
+        return {
+          response: { text: ext.text },
+          modelUsed: ext.modelLabel,
+          modelLabel: ext.modelLabel,
+          switchedFrom: 'Gemini Pool',
+        };
+      }
+    }
     const allDaily = MODEL_POOL.every((m) => m.dailyExhaustedUntil > now);
     const soonest = Math.min(
       ...MODEL_POOL.map((m) => Math.max(m.cooldownUntil, m.dailyExhaustedUntil))
@@ -433,23 +646,32 @@ async function generateStructuredWithPool(
   }
 
   let lastNonQuotaError: unknown = null;
+  let failedPrimaryLabel: string | undefined;
 
   for (const model of candidates) {
     try {
-      const config: Record<string, unknown> = {
-        systemInstruction: params.systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: params.responseSchema,
-      };
-      if (model.useLowThinking) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      }
+      let response: { text?: string };
+      if (model.supportsJsonSchema === false && textOnlyPrompt) {
+        response = await ai.models.generateContent({
+          model: model.id,
+          contents: `${params.systemInstruction}\n\nRespond ONLY with valid JSON.\n\n${textOnlyPrompt}`,
+        });
+      } else {
+        const config: Record<string, unknown> = {
+          systemInstruction: params.systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: params.responseSchema,
+        };
+        if (model.useLowThinking) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
 
-      const response = await ai.models.generateContent({
-        model: model.id,
-        contents: params.contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
-        config,
-      });
+        response = await ai.models.generateContent({
+          model: model.id,
+          contents: params.contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+          config,
+        });
+      }
 
       // Success clears any prior cooldown streak on this model
       model.cooldownUntil = 0;
@@ -460,10 +682,12 @@ async function generateStructuredWithPool(
         response,
         modelUsed: model.id,
         modelLabel: model.label,
+        switchedFrom: failedPrimaryLabel,
       };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       const errNow = Date.now();
+      if (!failedPrimaryLabel) failedPrimaryLabel = model.label;
 
       if (isRateLimitError(msg)) {
         const scope = detectQuotaScope(msg);
@@ -498,12 +722,33 @@ async function generateStructuredWithPool(
         continue;
       }
 
+      if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+        model.dailyExhaustedUntil = errNow + 60 * 60 * 1000;
+        lastNonQuotaError = err;
+        console.warn(
+          `[CliniDeck] ${model.id} unavailable (404); rotating to remaining pool models.`
+        );
+        continue;
+      }
+
       // Non-quota, non-overload error (e.g., 400 invalid argument, 403 bad key) — fail immediately
       throw err;
     }
   }
 
   // Every candidate we tried either hit quota or transient overload
+  if (textOnlyPrompt) {
+    const ext = await tryExternalFreeTextProviders(params.systemInstruction, textOnlyPrompt);
+    if (ext) {
+      return {
+        response: { text: ext.text },
+        modelUsed: ext.modelLabel,
+        modelLabel: ext.modelLabel,
+        switchedFrom: failedPrimaryLabel ?? 'Gemini Pool',
+      };
+    }
+  }
+
   const checkNow = Date.now();
   const anyCooling = MODEL_POOL.some(
     (m) => m.cooldownUntil > checkNow || m.dailyExhaustedUntil > checkNow
@@ -599,6 +844,8 @@ function sanitizeExtractedPayload(
     ? raw.keyTopics.map((t) => String(t).trim()).filter(Boolean)
     : [];
 
+  const topicRecalls = sanitizeTopicRecalls(raw.topicRecalls, suffix, fallbackPage);
+
   return {
     title: String(raw.title || fallbackTitle || 'Medical Study Deck').trim(),
     subject: String(raw.subject || 'Medical Sciences').trim(),
@@ -607,7 +854,35 @@ function sanitizeExtractedPayload(
     flashcards,
     qaItems,
     mcqs,
+    topicRecalls,
   };
+}
+
+function sanitizeTopicRecalls(
+  rawList: unknown,
+  suffix: string,
+  fallbackPage?: string
+) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      id: `tr_${suffix}_${idx}`,
+      topic: String(item.topic || '').trim(),
+      locationOrContext: String(item.locationOrContext || '').trim(),
+      keyFacts: Array.isArray(item.keyFacts)
+        ? item.keyFacts.map((f) => String(f).trim()).filter(Boolean)
+        : [],
+      mechanismOrFunction: String(item.mechanismOrFunction || '').trim(),
+      keywords: Array.isArray(item.keywords)
+        ? item.keywords.map((k) => String(k).trim()).filter(Boolean)
+        : [],
+      relatedKeywords: Array.isArray(item.relatedKeywords)
+        ? item.relatedKeywords.map((k) => String(k).trim()).filter(Boolean)
+        : [],
+      pageNumber: String(item.pageNumber || fallbackPage || '').trim() || undefined,
+    }))
+    .filter((t) => t.topic.length > 0 && (t.keyFacts.length > 0 || t.mechanismOrFunction.length > 0));
 }
 
 function parseGeminiJsonSafe(rawText: string): Record<string, unknown> {
@@ -616,7 +891,42 @@ function parseGeminiJsonSafe(rawText: string): Record<string, unknown> {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(cleaned) as Record<string, unknown>;
+
+  try {
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    // Strip trailing commas and isolate outermost JSON object
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      const sliced = cleaned
+        .slice(start, end + 1)
+        .replace(/,\s*([}\]])/g, '$1');
+      try {
+        return JSON.parse(sliced) as Record<string, unknown>;
+      } catch {
+        // Fall through to partial card salvage
+      }
+    }
+
+    // Salvage complete card objects if response was truncated mid-stream
+    const cardMatches = cleaned.match(/\{[^{}]*"front"\s*:\s*"[^"]*"[^{}]*"back"\s*:\s*"[^"]*"[^{}]*\}/g);
+    if (cardMatches && cardMatches.length > 0) {
+      const salvagedCards: Record<string, unknown>[] = [];
+      for (const m of cardMatches) {
+        try {
+          salvagedCards.push(JSON.parse(m.replace(/,\s*([}\]])/g, '$1')) as Record<string, unknown>);
+        } catch {
+          // Skip malformed item
+        }
+      }
+      if (salvagedCards.length > 0) {
+        return { cards: salvagedCards, topicRecalls: [] };
+      }
+    }
+
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  }
 }
 
 function formatApiError(err: unknown): {
@@ -710,6 +1020,40 @@ function formatApiError(err: unknown): {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({ ok: true });
+});
+
+app.get('/api/admin/models', (_req: Request, res: Response) => {
+  const now = Date.now();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    geminiKeyCount: getGeminiApiKeys().length,
+    groqConfigured: Boolean(process.env.GROQ_API_KEY),
+    openRouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
+    models: MODEL_POOL.map((m) => ({
+      id: m.id,
+      label: m.label,
+      status:
+        m.dailyExhaustedUntil > now
+          ? 'daily_cooling'
+          : m.cooldownUntil > now
+            ? 'minute_cooling'
+            : 'ready',
+      coolingSecondsRemaining: Math.max(
+        0,
+        Math.ceil((Math.max(m.cooldownUntil, m.dailyExhaustedUntil) - now) / 1000)
+      ),
+      consecutiveRateLimits: m.consecutiveRateLimits,
+    })),
+  });
+});
+
+app.post('/api/admin/reset-models', (_req: Request, res: Response) => {
+  for (const m of MODEL_POOL) {
+    m.cooldownUntil = 0;
+    m.dailyExhaustedUntil = 0;
+    m.consecutiveRateLimits = 0;
+  }
+  res.json({ ok: true, message: 'All model cooldowns reset.' });
 });
 
 /**
@@ -1046,6 +1390,293 @@ app.post('/api/generate-more', async (req: Request, res: Response) => {
       mcqs: sanitized.mcqs,
     });
   } catch (err: unknown) {
+    const { status, message } = formatApiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+function sanitizeAnkiFieldServer(value: string): string {
+  return value
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s*(?:->|=>|[→←↔])\s*/g, '; ')
+    .replace(/:/g, ';')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+const ankiCardsResponseSchema = {
+  type: Type.OBJECT,
+  properties: {
+    cards: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          cardStyle: {
+            type: Type.STRING,
+            description:
+              'Must be strictly "one_word", "fill_blank", or "descriptive".',
+          },
+          front: {
+            type: Type.STRING,
+            description:
+              'Context-intact recall prompt (one-word cue with full context, fill-in-the-blank using ______, or descriptive clinical/conceptual question). Never use colons (:) or arrows.',
+          },
+          back: {
+            type: Type.STRING,
+            description:
+              'Fact-dense clinical-approach answer (missing term + clinical context for fill_blank, concise term + clinical relevance for one_word, or structured clinical approach/mechanism for descriptive). Semicolons for multiple points; never use colons (:) or arrows.',
+          },
+          tags: {
+            type: Type.STRING,
+            description:
+              'Optional single concise tag (underscore-separated, no colons or spaces) if relevant, else empty string.',
+          },
+        },
+        required: ['cardStyle', 'front', 'back'],
+      },
+    },
+    topicRecalls: {
+      type: Type.ARRAY,
+      items: topicRecallItemSchema,
+      description: 'Active-recall topic summaries (location/context, key facts, mechanism, keywords, related keywords) for each major topic in the source.',
+    },
+  },
+  required: ['cards', 'topicRecalls'],
+};
+
+app.post('/api/anki-cards', upload.single('file'), async (req: Request, res: Response) => {
+  try {
+    const file = req.file;
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const sourceFile =
+      typeof req.body?.sourceFile === 'string' && req.body.sourceFile.trim()
+        ? req.body.sourceFile.trim()
+        : file?.originalname || '';
+    const fallbackDeckFromFile = sourceFile
+      ? sanitizeAnkiFieldServer(sourceFile.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim())
+      : '';
+    const deckName =
+      typeof req.body?.deckName === 'string' && req.body.deckName.trim()
+        ? sanitizeAnkiFieldServer(req.body.deckName.trim())
+        : fallbackDeckFromFile || 'CliniDeck';
+    const defaultTags =
+      typeof req.body?.tags === 'string' ? sanitizeAnkiFieldServer(req.body.tags.trim()) : '';
+
+    if (!file && !text) {
+      res.status(400).json({ error: 'Please upload a PDF or provide source text to generate Anki cards.' });
+      return;
+    }
+
+    if (file) {
+      const isPdfMime =
+        file.mimetype === 'application/pdf' ||
+        file.originalname.toLowerCase().endsWith('.pdf');
+      if (!isPdfMime || !isPdfBuffer(file.buffer)) {
+        res.status(400).json({
+          error: 'Invalid file format. Please upload a valid PDF (.pdf) document.',
+        });
+        return;
+      }
+    }
+
+    if (text && text.length > MAX_TEXT_CHARS) {
+      res.status(400).json({
+        error: `Input text exceeds the ${MAX_TEXT_CHARS.toLocaleString()} character limit.`,
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+
+    const systemInstruction = [
+      'You are a professional medical Anki card creator.',
+      'Walk LINE BY LINE through the provided PDF pages or text so no clinical fact, mechanism, drug, investigation, or value is skipped.',
+      'Stick strictly to two principles:',
+      '1) Minimum information principle: keep each card focused, clear, and uncluttered without losing clinical depth.',
+      '2) Optimize wording: keep FULL CONTEXT intact in every question so a single-word or short prompt is never ambiguous on its own.',
+      'Generate a balanced mix of three card styles (set cardStyle accurately):',
+      '- "one_word": Rapid-recall questions with explicit context on the front (e.g., "Nerve affected in acute post-viral vertigo without hearing loss (condition)") and a crisp 1-word/short-term answer + clinical approach on the back.',
+      '- "fill_blank": Fill-in-the-blank questions using ______ on the front with full clinical context (e.g., "In acute vestibular neuritis, ______ nerve is inflamed with sparing of ______ function"), and the missing term(s) + clinical approach on the back.',
+      '- "descriptive": Clinical-approach questions asking why/how/management/differentiation, with a structured clinical-approach answer on the back (pathophysiology, diagnostic clue, investigation/drug of choice, or key differentiator).',
+      'Rules:',
+      '- Clinical approach: Answers should reflect clinical reasoning grounded strictly in the source (mechanism, localization, diagnostic clue, management step).',
+      '- Strict boundaries: Never answer or interpret beyond the given text. No speculation or filler.',
+      '- CRITICAL FORMATTING: Never use colons (:) or arrows (->, =>, →, ←, ↔) anywhere inside front, back, or tags. Use semicolons (;) to separate points.',
+      '',
+      'Model Examples:',
+      '- one_word -> front: "Condition with acute vertigo, nausea, no hearing loss after viral infection" | back: "Acute vestibular neuritis; post-viral vestibular nerve inflammation; auditory sparing differentiates from labyrinthitis"',
+      '- fill_blank -> front: "Acute vestibular neuritis spares ______ function, distinguishing it from ______" | back: "Auditory (cochlear); labyrinthitis; localize to vestibular division of CN VIII"',
+      '- descriptive -> front: "Clinical approach to acute post-viral vertigo without hearing loss" | back: "Suspect acute vestibular neuritis; confirm intact hearing (normal Rinne/Weber); exclude central stroke via HINTS exam"',
+    ].join('\n');
+
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+
+    if (file) {
+      const pageListRaw = typeof req.body?.pageList === 'string' ? req.body.pageList : '';
+      const parsedPages = pageListRaw
+        .split(',')
+        .map((s: string) => Number.parseInt(s.trim(), 10))
+        .filter((n: number) => Number.isFinite(n) && n > 0);
+      const pageContext =
+        parsedPages.length > 0
+          ? `These PDF pages correspond to "${sourceFile || 'document'}" pages ${parsedPages.join(', ')}.`
+          : sourceFile
+            ? `Source PDF: "${sourceFile}".`
+            : '';
+      parts.push({
+        inlineData: {
+          mimeType: 'application/pdf',
+          data: file.buffer.toString('base64'),
+        },
+      });
+      parts.push({
+        text: [
+          'Go LINE BY LINE through every page in this PDF slice and create Anki cards covering all facts, clinical concepts, tables, and mechanisms.',
+          'Include a balanced mix of one_word (with full context), fill_blank (with ______), and descriptive (clinical-approach) cards.',
+          pageContext,
+          'Skip purely blank dividers or cover pages with no factual content.',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+    } else {
+      parts.push({
+        text: [
+          'Go LINE BY LINE through the following text and create Anki cards with a balanced mix of one_word (with full context), fill_blank (using ______), and descriptive (clinical-approach) cards:',
+          '',
+          text,
+        ].join('\n'),
+      });
+    }
+
+    const { response, modelLabel, switchedFrom } = await generateStructuredWithPool(ai, {
+      contents: { parts },
+      systemInstruction,
+      responseSchema: ankiCardsResponseSchema,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    const rawText = (response.text ?? '').trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'No Anki cards could be generated from this source.' });
+      return;
+    }
+
+    const parsed = parseGeminiJsonSafe(rawText);
+    const rawCards = Array.isArray(parsed.cards) ? parsed.cards : [];
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const cards = rawCards
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const rawStyle = String(item.cardStyle || '').trim();
+        const cardStyle =
+          rawStyle === 'one_word' || rawStyle === 'fill_blank' || rawStyle === 'descriptive'
+            ? rawStyle
+            : 'descriptive';
+        return {
+          id: `anki_${suffix}_${idx}`,
+          noteType: 'Basic',
+          deckName,
+          front: sanitizeAnkiFieldServer(String(item.front || '')),
+          back: sanitizeAnkiFieldServer(String(item.back || '')),
+          tags: defaultTags || sanitizeAnkiFieldServer(String(item.tags || '')).replace(/\s+/g, '_'),
+          cardStyle,
+        };
+      })
+      .filter((c) => c.front.length > 0 && c.back.length > 0);
+
+    if (cards.length === 0 && !file) {
+      res.status(422).json({
+        error: 'Could not extract atomic Anki cards from the provided text.',
+      });
+      return;
+    }
+
+    res.json({
+      cards,
+      topicRecalls: sanitizeTopicRecalls(parsed.topicRecalls, suffix),
+      deckName,
+      modelLabel,
+      switchedFrom,
+    });
+  } catch (err: unknown) {
+    console.error('[CliniDeck anki-cards error]:', err);
+    const formatted = formatApiError(err);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(formatted.status).json({
+      error: formatted.message,
+      retryable: formatted.retryable ?? false,
+      retryAfterSeconds: formatted.retryAfterSeconds,
+      quotaScope: formatted.quotaScope,
+    });
+  }
+});
+
+app.post('/api/topic-recall', async (req: Request, res: Response) => {
+  try {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+    const keyTopics = Array.isArray(req.body?.keyTopics)
+      ? req.body.keyTopics.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 30)
+      : [];
+    const snippets = Array.isArray(req.body?.snippets)
+      ? req.body.snippets.map((s: unknown) => String(s).trim()).filter(Boolean).slice(0, 60)
+      : [];
+
+    if (!title && keyTopics.length === 0 && snippets.length === 0) {
+      res.status(400).json({ error: 'Deck topics or study items are required to generate topic recall sheets.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const systemInstruction = [
+      'You are an expert medical & rapid-recall educator.',
+      'For each important topic in the study deck, create a structured active-recall sheet containing:',
+      '- locationOrContext: where it is (anatomical location, course, or clinical context)',
+      '- keyFacts: 3-6 ultra-concise, fact-dense bullets',
+      '- mechanismOrFunction: how it works (physiology, mechanism of action, or pathophysiology)',
+      '- keywords: 3-6 core recall trigger words/buzzwords',
+      '- relatedKeywords: 3-6 related or differential concepts',
+      'Stay strictly grounded in the provided deck content.',
+    ].join(' ');
+
+    const userPrompt = [
+      title ? `Deck Title: ${title}` : '',
+      subject ? `Subject: ${subject}` : '',
+      summary ? `Summary: ${summary}` : '',
+      keyTopics.length > 0 ? `Key Topics: ${keyTopics.join(', ')}` : '',
+      snippets.length > 0 ? `Study Content Snippets:\n${snippets.join('\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const { response, modelLabel } = await generateStructuredWithPool(ai, {
+      contents: { parts: [{ text: userPrompt }] },
+      systemInstruction,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          topicRecalls: {
+            type: Type.ARRAY,
+            items: topicRecallItemSchema,
+          },
+        },
+        required: ['topicRecalls'],
+      },
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    const rawText = (response.text ?? '').trim();
+    const parsed = rawText ? parseGeminiJsonSafe(rawText) : {};
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const topicRecalls = sanitizeTopicRecalls(parsed.topicRecalls, suffix);
+
+    res.json({ topicRecalls, modelLabel });
+  } catch (err: unknown) {
+    console.error('[CliniDeck topic-recall error]:', err);
     const { status, message } = formatApiError(err);
     res.status(status).json({ error: message });
   }

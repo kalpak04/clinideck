@@ -11,17 +11,35 @@ import {
   Stethoscope,
   PanelLeftClose,
   Star,
+  Layers,
+  LogIn,
+  LogOut,
+  Cloud,
+  RefreshCw,
+  Shield,
 } from 'lucide-react';
-import type { StudyDeck } from '../types/study';
+import type { SavedAnkiDeck, StudyDeck } from '../types/study';
 
 interface SidebarProps {
   decks: StudyDeck[];
+  savedAnkiDecks?: SavedAnkiDeck[];
   activeDeckId: string | null;
+  activeAnkiDeckId?: string | null;
+  isAnkiCreatorActive?: boolean;
+  userEmail?: string | null;
+  isAdmin?: boolean;
+  isSyncing?: boolean;
   theme: 'light' | 'dark';
   isOpenMobile: boolean;
   onCloseMobile: () => void;
   onSelectDeck: (id: string) => void;
+  onSelectAnkiDeck?: (id: string) => void;
+  onDeleteAnkiDeck?: (id: string) => void;
   onNewUpload: () => void;
+  onOpenAnkiCreator: () => void;
+  onOpenAuth: () => void;
+  onOpenAdmin?: () => void;
+  onSignOut: () => void;
   onDeleteDeck: (id: string) => void;
   onRenameDeck: (id: string, newTitle: string) => void;
   onImportJson: (file: File) => void;
@@ -30,12 +48,24 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   decks,
+  savedAnkiDecks = [],
   activeDeckId,
+  activeAnkiDeckId = null,
+  isAnkiCreatorActive = false,
+  userEmail = null,
+  isAdmin = false,
+  isSyncing = false,
   theme,
   isOpenMobile,
   onCloseMobile,
   onSelectDeck,
+  onSelectAnkiDeck,
+  onDeleteAnkiDeck,
   onNewUpload,
+  onOpenAnkiCreator,
+  onOpenAuth,
+  onOpenAdmin,
+  onSignOut,
   onDeleteDeck,
   onRenameDeck,
   onImportJson,
@@ -96,8 +126,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Primary Upload Action */}
-      <div className="p-4">
+      {/* Primary Upload Action & Extra Anki Creator */}
+      <div className="p-4 space-y-2">
         <button
           type="button"
           onClick={() => {
@@ -108,6 +138,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <FileUp className="h-4 w-4 shrink-0" />
           <span>Upload PDF Notes</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenAnkiCreator();
+            onCloseMobile();
+          }}
+          className={`flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2 text-xs font-semibold transition-colors duration-150 whitespace-nowrap ${
+            isAnkiCreatorActive
+              ? 'border-sky-500 bg-sky-50 text-sky-800 dark:border-sky-400 dark:bg-sky-950/60 dark:text-sky-300'
+              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Layers className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+          <span>Anki Card Creator</span>
         </button>
       </div>
 
@@ -310,10 +356,133 @@ export const Sidebar: React.FC<SidebarProps> = ({
             })}
           </ul>
         )}
+
+        {/* Saved Anki Decks (kept separate from PDF Study Decks) */}
+        {savedAnkiDecks.length > 0 && (
+          <div className="mt-5">
+            <div className="mb-2 flex items-center justify-between px-2 pt-1">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                <Layers className="h-3 w-3 text-sky-600 dark:text-sky-400" />
+                <span>Saved Anki Decks</span>
+              </span>
+              <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500">
+                {savedAnkiDecks.length}
+              </span>
+            </div>
+            <ul className="space-y-1">
+              {savedAnkiDecks.map((ankiDeck) => {
+                const isSelected = isAnkiCreatorActive && activeAnkiDeckId === ankiDeck.id;
+                return (
+                  <li key={ankiDeck.id}>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        onSelectAnkiDeck?.(ankiDeck.id);
+                        onCloseMobile();
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectAnkiDeck?.(ankiDeck.id);
+                          onCloseMobile();
+                        }
+                      }}
+                      className={`group flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-sky-50 text-sky-900 ring-1 ring-sky-200 dark:bg-sky-950/60 dark:text-sky-200 dark:ring-sky-800'
+                          : 'text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-semibold">{ankiDeck.deckName}</p>
+                        <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {ankiDeck.cards.length} Anki cards
+                        </p>
+                      </div>
+                      {onDeleteAnkiDeck && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteAnkiDeck(ankiDeck.id);
+                          }}
+                          aria-label={`Delete ${ankiDeck.deckName}`}
+                          className="rounded p-1 text-slate-400 opacity-0 transition-opacity hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-rose-950/60 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
       </div>
 
-      {/* Sidebar Footer: Import JSON & Theme Toggle */}
+      {/* Sidebar Footer: Account Sync, Import JSON & Theme Toggle */}
       <div className="border-t border-slate-200 p-3 dark:border-slate-800 space-y-1.5">
+        {userEmail ? (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-2.5 py-2 dark:border-emerald-900/50 dark:bg-emerald-950/30">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                  {isSyncing ? (
+                    <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : (
+                    <Cloud className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>{isSyncing ? 'Syncing...' : 'Cloud Synced'}</span>
+                  {isAdmin && (
+                    <span className="rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold uppercase text-amber-800 dark:bg-amber-950/80 dark:text-amber-300">
+                      Admin
+                    </span>
+                  )}
+                </div>
+                <p className="truncate text-[11px] text-slate-600 dark:text-slate-400">
+                  {userEmail}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+                className="rounded-md p-1.5 text-slate-500 transition-colors hover:bg-white hover:text-rose-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {isAdmin && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenAdmin();
+                  onCloseMobile();
+                }}
+                className="flex w-full items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-1.5 text-xs font-semibold text-amber-800 transition-colors hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
+              >
+                <Shield className="h-3.5 w-3.5 shrink-0" />
+                <span>Admin Console</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenAuth();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs font-semibold text-sky-800 transition-colors hover:bg-sky-100 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/70 whitespace-nowrap"
+          >
+            <LogIn className="h-3.5 w-3.5 shrink-0" />
+            <span>Sign In &amp; Sync Decks</span>
+          </button>
+        )}
+
         <input
           ref={importInputRef}
           type="file"

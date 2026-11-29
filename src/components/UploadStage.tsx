@@ -364,6 +364,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
         flashcards: Array.isArray(data.flashcards) ? data.flashcards : [],
         qaItems: Array.isArray(data.qaItems) ? data.qaItems : [],
         mcqs: Array.isArray(data.mcqs) ? data.mcqs : [],
+        topicRecalls: Array.isArray(data.topicRecalls) ? data.topicRecalls : [],
         quizHistory: [],
         extractionDensity: density,
       };
