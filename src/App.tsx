@@ -753,10 +753,10 @@ export default function App() {
     setActiveJob((prev) =>
       prev
         ? {
-            ...prev,
-            currentPacingSeconds: nextSec,
-            activeModelLabel: modelLabel || prev.activeModelLabel,
-          }
+          ...prev,
+          currentPacingSeconds: nextSec,
+          activeModelLabel: modelLabel || prev.activeModelLabel,
+        }
         : prev
     );
   };
@@ -783,9 +783,9 @@ export default function App() {
         setActiveJob((prev) =>
           prev
             ? {
-                ...prev,
-                currentLabel: `Adaptive pacing breather (${rem}s) to stay under API rate limits...`,
-              }
+              ...prev,
+              currentLabel: `Adaptive pacing breather (${rem}s) to stay under API rate limits...`,
+            }
             : prev
         );
         const ok = await sleepInterruptible(1000, runId);
@@ -819,8 +819,8 @@ export default function App() {
         formData.append('customTitle', task.customTitle);
       }
 
-      const authHeaders = await getOptionalAuthHeaders();
-      const response = await fetch('/api/extract-batch', {
+      let authHeaders = await getOptionalAuthHeaders();
+      let response = await fetch('/api/extract-batch', {
         method: 'POST',
         headers: authHeaders,
         body: formData,
@@ -828,6 +828,25 @@ export default function App() {
         redirect: 'manual',
         signal: controller.signal,
       });
+
+      // If signed-in user's ID token expired mid-extraction, force-refresh once and retry
+      if (
+        response.status === 401 &&
+        (response.headers.get('content-type') || '').includes('application/json') &&
+        userRef.current
+      ) {
+        authHeaders = await getOptionalAuthHeaders(true);
+        if (authHeaders.Authorization) {
+          response = await fetch('/api/extract-batch', {
+            method: 'POST',
+            headers: authHeaders,
+            body: formData,
+            credentials: 'include',
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        }
+      }
 
       // Detect proxy 302 auth redirects (e.g. __cookie_check.html / applet-auth-bridge)
       // BEFORE attempting to parse HTML as JSON so pages are NEVER silently skipped!
@@ -885,8 +904,8 @@ export default function App() {
                   : undefined,
             quotaScope:
               errData?.quotaScope === 'daily' ||
-              errData?.quotaScope === 'minute' ||
-              errData?.quotaScope === 'concurrency'
+                errData?.quotaScope === 'minute' ||
+                errData?.quotaScope === 'concurrency'
                 ? errData.quotaScope
                 : response.status === 429
                   ? 'minute'
@@ -894,6 +913,7 @@ export default function App() {
             splitRecommended:
               Boolean(errData?.splitRecommended) ||
               response.status === 413 ||
+              response.status === 502 ||
               response.status === 504,
           }
         );
@@ -997,12 +1017,12 @@ export default function App() {
     setActiveJob((prev) =>
       prev
         ? {
-            ...prev,
-            completedPages: prev.completedPages + coveredPages.length,
-            cardsAdded: prev.cardsAdded + result.flashcards.length,
-            qaAdded: prev.qaAdded + result.qaItems.length,
-            mcqsAdded: prev.mcqsAdded + result.mcqs.length,
-          }
+          ...prev,
+          completedPages: prev.completedPages + coveredPages.length,
+          cardsAdded: prev.cardsAdded + result.flashcards.length,
+          qaAdded: prev.qaAdded + result.qaItems.length,
+          mcqsAdded: prev.mcqsAdded + result.mcqs.length,
+        }
         : prev
     );
   };
@@ -1096,10 +1116,10 @@ export default function App() {
       setActiveJob((prev) =>
         prev
           ? {
-              ...prev,
-              sessionAlert: undefined,
-              currentLabel: `Extracting ${task.fileName} (pp. ${rangeText})${retrySuffix}`,
-            }
+            ...prev,
+            sessionAlert: undefined,
+            currentLabel: `Extracting ${task.fileName} (pp. ${rangeText})${retrySuffix}`,
+          }
           : prev
       );
 
@@ -1112,9 +1132,9 @@ export default function App() {
           err instanceof BatchFetchError
             ? err
             : new BatchFetchError(
-                err instanceof Error ? err.message : 'Batch extraction failed',
-                { status: 500, retryable: true, retryAfterSeconds: 10 }
-              );
+              err instanceof Error ? err.message : 'Batch extraction failed',
+              { status: 500, retryable: true, retryAfterSeconds: 10 }
+            );
 
         if (jobControlRef.current.stopped || batchErr.status === 499) {
           throw batchErr;
@@ -1125,9 +1145,9 @@ export default function App() {
           setActiveJob((prev) =>
             prev
               ? {
-                  ...prev,
-                  currentLabel: `Verifying preview session before retrying pp. ${rangeText}...`,
-                }
+                ...prev,
+                currentLabel: `Verifying preview session before retrying pp. ${rangeText}...`,
+              }
               : prev
           );
 
@@ -1165,6 +1185,19 @@ export default function App() {
             };
           }
 
+          if (sessionAlive && pages.length === 1 && transientAttempts < MAX_TRANSIENT_RETRIES) {
+            transientAttempts += 1;
+            const resumed = await waitWithCountdown(
+              8 + (transientAttempts - 1) * 6,
+              `Gateway interruption on p. ${rangeText}`,
+              runId
+            );
+            if (!resumed) {
+              throw new BatchFetchError('Stopped', { status: 499, retryable: false });
+            }
+            continue;
+          }
+
           if (!sessionAlive && authRecoveryAttempts < 1) {
             authRecoveryAttempts++;
             const refreshed = await trySilentSessionRefresh();
@@ -1178,12 +1211,12 @@ export default function App() {
           setActiveJob((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'paused',
-                  currentLabel: `Paused safely at pp. ${rangeText} — preview session requires refresh.`,
-                  sessionAlert:
-                    'Your browser blocked or expired the preview iframe auth cookie (302 redirect). All cards extracted so far are safely saved. Open the app in a new tab (top-right icon) or click Refresh Preview (↻), then click "Add PDF / Pages" on your deck — CliniDeck will automatically pick up from the remaining uncovered pages.',
-                }
+                ...prev,
+                status: 'paused',
+                currentLabel: `Paused safely at pp. ${rangeText} — preview session requires refresh.`,
+                sessionAlert:
+                  'Your browser blocked or expired the preview iframe auth cookie (302 redirect). All cards extracted so far are safely saved. Open the app in a new tab (top-right icon) or click Refresh Preview (↻), then click "Add PDF / Pages" on your deck — CliniDeck will automatically pick up from the remaining uncovered pages.',
+              }
               : prev
           );
           const resumedAfterPause = await waitWhilePaused(runId);
@@ -1205,12 +1238,12 @@ export default function App() {
             setActiveJob((prev) =>
               prev
                 ? {
-                    ...prev,
-                    status: 'paused',
-                    currentLabel: `Paused safely at pp. ${rangeText} — daily API quota reached.`,
-                    sessionAlert:
-                      'Your Gemini API key reached its daily request limit across both primary and fast-lite models. All cards extracted so far are safely saved in your browser. Click Resume once your daily quota resets, or return later and click "Add PDF / Pages" to continue automatically from the remaining uncovered pages.',
-                  }
+                  ...prev,
+                  status: 'paused',
+                  currentLabel: `Paused safely at pp. ${rangeText} — daily API quota reached.`,
+                  sessionAlert:
+                    'Your Gemini API key reached its daily request limit across both primary and fast-lite models. All cards extracted so far are safely saved in your browser. Click Resume once your daily quota resets, or return later and click "Add PDF / Pages" to continue automatically from the remaining uncovered pages.',
+                }
                 : prev
             );
             const resumedAfterDaily = await waitWhilePaused(runId);
@@ -1249,9 +1282,9 @@ export default function App() {
           setActiveJob((prev) =>
             prev
               ? {
-                  ...prev,
-                  currentLabel: `Dense pages (${rangeText}) — splitting into smaller slices...`,
-                }
+                ...prev,
+                currentLabel: `Dense pages (${rangeText}) — splitting into smaller slices...`,
+              }
               : prev
           );
           const leftRes = await extractSliceResilient(
@@ -1360,9 +1393,9 @@ export default function App() {
         setActiveJob((prev) =>
           prev
             ? {
-                ...prev,
-                completedBatches: prev.completedBatches + 1,
-              }
+              ...prev,
+              completedBatches: prev.completedBatches + 1,
+            }
             : prev
         );
 
@@ -1387,9 +1420,9 @@ export default function App() {
         setActiveJob((prev) =>
           prev
             ? {
-                ...prev,
-                failedBatches: [...prev.failedBatches, failure],
-              }
+              ...prev,
+              failedBatches: [...prev.failedBatches, failure],
+            }
             : prev
         );
       }
@@ -1613,12 +1646,12 @@ export default function App() {
     setActiveJob((prev) =>
       prev
         ? {
-            ...prev,
-            status: 'running',
-            totalBatches: prev.completedBatches + retryTasks.length,
-            failedBatches: [],
-            currentLabel: `Retrying ${retryTasks.length} batch(es) (${failedPageCount} pages)...`,
-          }
+          ...prev,
+          status: 'running',
+          totalBatches: prev.completedBatches + retryTasks.length,
+          failedBatches: [],
+          currentLabel: `Retrying ${retryTasks.length} batch(es) (${failedPageCount} pages)...`,
+        }
         : prev
     );
 
@@ -2115,22 +2148,20 @@ export default function App() {
                         if (tab.id !== 'mcq') setDrillMarkedMcqs(false);
                         setStudyMode(tab.id);
                       }}
-                      className={`relative flex h-16 items-center gap-1.5 text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
-                        isActive
-                          ? 'text-sky-700 dark:text-sky-400 font-semibold'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                      }`}
+                      className={`relative flex h-16 items-center gap-1.5 text-sm font-medium transition-all whitespace-nowrap shrink-0 ${isActive
+                        ? 'text-sky-700 dark:text-sky-400 font-semibold'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                        }`}
                     >
                       {'isMarked' in tab && tab.isMarked && (
                         <Star className="h-3.5 w-3.5 fill-amber-500 text-amber-500" />
                       )}
                       <span>{tab.label}</span>
                       <span
-                        className={`font-mono text-xs tabular-nums px-1.5 py-0.5 rounded-full ${
-                          'isMarked' in tab && tab.isMarked && tab.count > 0
-                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 font-semibold'
-                            : 'text-slate-400 dark:text-slate-500'
-                        }`}
+                        className={`font-mono text-xs tabular-nums px-1.5 py-0.5 rounded-full ${'isMarked' in tab && tab.isMarked && tab.count > 0
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 font-semibold'
+                          : 'text-slate-400 dark:text-slate-500'
+                          }`}
                       >
                         {tab.count}
                       </span>
@@ -2194,11 +2225,10 @@ export default function App() {
                     if (tab.id !== 'mcq') setDrillMarkedMcqs(false);
                     setStudyMode(tab.id);
                   }}
-                  className={`flex-1 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    studyMode === tab.id
-                      ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 font-semibold'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50'
-                  }`}
+                  className={`flex-1 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${studyMode === tab.id
+                    ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 font-semibold'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50'
+                    }`}
                 >
                   {tab.label}
                 </button>
@@ -2421,11 +2451,10 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-2.5 rounded-lg border px-4 py-3 text-xs font-medium shadow-md no-print ${
-            toast.type === 'error'
-              ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200'
-              : 'border-slate-200 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100'
-          }`}
+          className={`fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-2.5 rounded-lg border px-4 py-3 text-xs font-medium shadow-md no-print ${toast.type === 'error'
+            ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200'
+            : 'border-slate-200 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100'
+            }`}
         >
           {toast.type === 'error' ? (
             <AlertCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />

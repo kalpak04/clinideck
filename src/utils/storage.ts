@@ -317,10 +317,14 @@ function triggerDownload(blob: Blob, filename: string): void {
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = filename;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Delay revocation so mobile browsers (Safari/Chrome) finish reading the blob
+  // before the object URL is invalidated.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function slugify(name: string): string {
@@ -554,8 +558,32 @@ export function exportAnkiCardsToColonCsv(
   defaultTags = ''
 ): void {
   const content = formatAnkiColonCsv(cards, deckName, defaultTags);
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+  const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
   triggerDownload(blob, `${slugify(deckName)}-anki-colon.csv`);
+}
+
+export function exportDeckToAnkiColonCsv(deck: StudyDeck): void {
+  const cards: AnkiCardItem[] = deck.flashcards.map((card) => {
+    const formatLabel =
+      card.format === 'clinical_vignette' ? 'Clinical_Vignette' : 'Exam_One_Liner';
+    const backParts = [card.back];
+    if (card.clinicalPearl?.trim()) {
+      backParts.push(`Pearl; ${card.clinicalPearl.trim()}`);
+    }
+    const tags = [deck.subject, card.topic, formatLabel]
+      .filter(Boolean)
+      .map((t) => sanitizeAnkiColonField(t).replace(/\s+/g, '_'))
+      .join('_');
+    return {
+      id: card.id,
+      noteType: 'Basic',
+      deckName: deck.title,
+      front: card.front,
+      back: backParts.join(' — '),
+      tags,
+    };
+  });
+  exportAnkiCardsToColonCsv(cards, deck.title);
 }
 
 export function exportAnkiCardsToStandardCsv(
@@ -564,7 +592,7 @@ export function exportAnkiCardsToStandardCsv(
   defaultTags = ''
 ): void {
   const content = formatAnkiStandardCsv(cards, deckName, defaultTags);
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+  const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
   triggerDownload(blob, `${slugify(deckName)}-anki-standard.csv`);
 }
 

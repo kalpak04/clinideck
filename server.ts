@@ -800,11 +800,11 @@ function getGeminiApiKeys(): string[] {
 }
 
 let geminiKeyCursor = 0;
-let geminiClientFactoryForTest: (() => GoogleGenAI) | null = null;
+let geminiClientFactoryForTest: ((keyIndex?: number) => GoogleGenAI) | null = null;
 
 function getGeminiClient(keyIndex?: number): GoogleGenAI {
   if (geminiClientFactoryForTest) {
-    return geminiClientFactoryForTest();
+    return geminiClientFactoryForTest(keyIndex);
   }
   const keys = getGeminiApiKeys();
   if (keys.length === 0) {
@@ -1164,6 +1164,46 @@ interface PooledModelState {
   consecutiveRateLimits: number;
 }
 
+interface KeyModelCooldownState {
+  cooldownUntil: number;
+  dailyExhaustedUntil: number;
+  unavailableUntil: number;
+  consecutiveRateLimits: number;
+}
+
+const keyModelStateMap = new Map<string, KeyModelCooldownState>();
+
+function getKeyModelState(keyIdx: number, modelId: string): KeyModelCooldownState {
+  const k = `${keyIdx}::${modelId}`;
+  let state = keyModelStateMap.get(k);
+  if (!state) {
+    state = {
+      cooldownUntil: 0,
+      dailyExhaustedUntil: 0,
+      unavailableUntil: 0,
+      consecutiveRateLimits: 0,
+    };
+    keyModelStateMap.set(k, state);
+  }
+  return state;
+}
+
+function syncAggregateModelPoolState(model: PooledModelState, keyCount: number, now: number) {
+  const count = Math.max(1, keyCount);
+  const states: KeyModelCooldownState[] = [];
+  for (let i = 0; i < count; i++) {
+    states.push(getKeyModelState(i, model.id));
+  }
+  const allDaily = states.every((s) => s.dailyExhaustedUntil > now);
+  const allBlocked = states.every((s) => s.cooldownUntil > now || s.dailyExhaustedUntil > now);
+  model.dailyExhaustedUntil = allDaily ? Math.min(...states.map((s) => s.dailyExhaustedUntil)) : 0;
+  model.cooldownUntil =
+    allBlocked && !allDaily
+      ? Math.min(...states.map((s) => Math.max(s.cooldownUntil, s.dailyExhaustedUntil)))
+      : 0;
+  model.consecutiveRateLimits = Math.max(...states.map((s) => s.consecutiveRateLimits));
+}
+
 const MODEL_POOL: PooledModelState[] = [
   {
     id: GEMINI_MODEL,
@@ -1368,25 +1408,51 @@ function extractTextFromContents(contents: unknown): string | null {
     .join('\n\n');
 }
 
-function throwCoolingErrorForPool(pool: PooledModelState[], now: number): never {
+function throwCoolingErrorForPool(
+  pool: PooledModelState[],
+  now: number,
+  keyCount = 1
+): never {
   const targetPool = pool.length > 0 ? pool : MODEL_POOL;
-  const allDaily = targetPool.every((m) => m.dailyExhaustedUntil > now);
-  const soonest = Math.min(
-    ...targetPool.map((m) => Math.max(m.cooldownUntil, m.dailyExhaustedUntil))
-  );
+  const count = Math.max(1, keyCount);
+  let allDaily = true;
+  let soonest = Infinity;
+
+  for (const m of targetPool) {
+    for (let k = 0; k < count; k++) {
+      const s = getKeyModelState(k, m.id);
+      if (s.unavailableUntil > now && s.dailyExhaustedUntil <= now && s.cooldownUntil <= now) {
+        continue;
+      }
+      if (s.dailyExhaustedUntil <= now) {
+        allDaily = false;
+      }
+      const blockedUntil = Math.max(s.cooldownUntil, s.dailyExhaustedUntil);
+      if (blockedUntil > now && blockedUntil < soonest) {
+        soonest = blockedUntil;
+      }
+    }
+  }
+
+  if (!Number.isFinite(soonest)) {
+    soonest = now + 25_000;
+    allDaily = false;
+  }
   const waitSec = Math.max(5, Math.min(65, Math.ceil((soonest - now) / 1000)));
   throw new AllModelsCoolingError(waitSec, allDaily ? 'daily' : 'minute');
 }
 
 async function generateStructuredWithPool(
-  ai: GoogleGenAI,
+  aiOrNull: GoogleGenAI | null,
   params: {
     contents: unknown;
     systemInstruction: string;
     responseSchema: Record<string, unknown>;
+    validateJson?: boolean;
   }
 ): Promise<{
   response: { text?: string };
+  parsedJson?: Record<string, unknown>;
   modelUsed: string;
   modelLabel: string;
   switchedFrom?: string;
@@ -1397,10 +1463,37 @@ async function generateStructuredWithPool(
     (m) => m.supportsJsonSchema !== false || textOnlyPrompt !== null
   );
 
-  // Order available models: prefer primary when ready, otherwise any unblocked model
-  const candidates = eligiblePool.filter(
-    (m) => m.cooldownUntil <= now && m.dailyExhaustedUntil <= now
-  );
+  const usingTestFactory = Boolean(geminiClientFactoryForTest) || Boolean(aiOrNull);
+  const keyCount =
+    usingTestFactory && process.env.TEST_MULTI_KEY !== 'true'
+      ? 1
+      : getGeminiApiKeys().length;
+  if (!usingTestFactory && keyCount === 0) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.'
+    );
+  }
+
+  // Build ready (keyIdx, model) candidates, prioritizing models in pool order and rotating keys
+  const startKey = keyCount > 0 ? geminiKeyCursor % keyCount : 0;
+  if (!usingTestFactory && keyCount > 0) {
+    geminiKeyCursor = (startKey + 1) % keyCount;
+  }
+
+  const candidates: Array<{ keyIdx: number; model: PooledModelState }> = [];
+  for (const model of eligiblePool) {
+    for (let offset = 0; offset < keyCount; offset++) {
+      const keyIdx = (startKey + offset) % keyCount;
+      const state = getKeyModelState(keyIdx, model.id);
+      if (
+        state.cooldownUntil <= now &&
+        state.dailyExhaustedUntil <= now &&
+        state.unavailableUntil <= now
+      ) {
+        candidates.push({ keyIdx, model });
+      }
+    }
+  }
 
   if (candidates.length === 0) {
     if (textOnlyPrompt) {
@@ -1414,17 +1507,21 @@ async function generateStructuredWithPool(
         };
       }
     }
-    throwCoolingErrorForPool(eligiblePool, now);
+    throwCoolingErrorForPool(eligiblePool, now, keyCount);
   }
 
   let lastNonQuotaError: unknown = null;
   let failedPrimaryLabel: string | undefined;
+  let jsonRetries = 0;
 
-  for (const model of candidates) {
+  for (const { keyIdx, model } of candidates) {
+    const state = getKeyModelState(keyIdx, model.id);
+    const client = aiOrNull || getGeminiClient(keyIdx);
+
     try {
       let response: { text?: string };
       if (model.supportsJsonSchema === false && textOnlyPrompt) {
-        response = await ai.models.generateContent({
+        response = await client.models.generateContent({
           model: model.id,
           contents: `${params.systemInstruction}\n\nRespond ONLY with valid JSON.\n\n${textOnlyPrompt}`,
         });
@@ -1438,64 +1535,93 @@ async function generateStructuredWithPool(
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
 
-        response = await ai.models.generateContent({
+        response = await client.models.generateContent({
           model: model.id,
-          contents: params.contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+          contents: params.contents as Parameters<typeof client.models.generateContent>[0]['contents'],
           config,
         });
       }
 
-      // Success clears any prior cooldown streak on this model
-      model.cooldownUntil = 0;
-      model.dailyExhaustedUntil = 0;
-      model.consecutiveRateLimits = 0;
+      let parsedJson: Record<string, unknown> | undefined;
+      if (params.validateJson) {
+        const raw = (response.text ?? '').trim();
+        if (raw) {
+          try {
+            parsedJson = parseGeminiJsonSafe(raw);
+          } catch (jsonErr: unknown) {
+            lastNonQuotaError = jsonErr;
+            if (!failedPrimaryLabel) failedPrimaryLabel = model.label;
+            jsonRetries += 1;
+            console.warn(
+              `[CliniDeck] ${model.id} (key #${keyIdx}) returned malformed/truncated JSON; ${jsonRetries < 2 ? 'retrying with alternate model/key' : 'stopping JSON retries'}.`
+            );
+            if (jsonRetries < 2) {
+              continue;
+            }
+            throw jsonErr;
+          }
+        }
+      }
+
+      // Success clears any prior cooldown streak on this (key, model)
+      state.cooldownUntil = 0;
+      state.dailyExhaustedUntil = 0;
+      state.unavailableUntil = 0;
+      state.consecutiveRateLimits = 0;
+      syncAggregateModelPoolState(model, keyCount, Date.now());
 
       return {
         response,
+        parsedJson,
         modelUsed: model.id,
         modelLabel: model.label,
         switchedFrom: failedPrimaryLabel,
       };
     } catch (err: unknown) {
+      if (err instanceof SyntaxError) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const errNow = Date.now();
       if (!failedPrimaryLabel) failedPrimaryLabel = model.label;
 
       if (isRateLimitError(msg)) {
         const scope = detectQuotaScope(msg);
-        model.consecutiveRateLimits += 1;
+        state.consecutiveRateLimits += 1;
 
         if (scope === 'daily') {
-          model.dailyExhaustedUntil = errNow + 15 * 60 * 1000;
+          state.dailyExhaustedUntil = errNow + 15 * 60 * 1000;
           console.warn(
-            `[CliniDeck] ${model.id} hit daily quota; rotating to remaining pool models.`
+            `[CliniDeck] ${model.id} (key #${keyIdx}) hit daily quota; rotating to remaining keys/models.`
           );
         } else {
           const parsedDelay = parseRetryDelaySeconds(msg);
           const cooldownSec = parsedDelay
             ? Math.min(65, parsedDelay + 3)
-            : model.consecutiveRateLimits >= 2
+            : state.consecutiveRateLimits >= 2
               ? 64
               : 35;
-          model.cooldownUntil = errNow + cooldownSec * 1000;
+          state.cooldownUntil = errNow + cooldownSec * 1000;
           console.warn(
-            `[CliniDeck] ${model.id} hit per-minute 429 (cooling ${cooldownSec}s); rotating to alternate model if ready.`
+            `[CliniDeck] ${model.id} (key #${keyIdx}) hit per-minute 429 (cooling ${cooldownSec}s); rotating to alternate key/model.`
           );
         }
+        syncAggregateModelPoolState(model, keyCount, errNow);
         continue;
       }
 
       if (isTransientOverloadError(msg)) {
-        model.cooldownUntil = errNow + 15_000;
+        state.cooldownUntil = errNow + 15_000;
+        syncAggregateModelPoolState(model, keyCount, errNow);
         lastNonQuotaError = err;
         console.warn(
-          `[CliniDeck] ${model.id} returned transient 503/overload (cooling 15s); trying alternate model.`
+          `[CliniDeck] ${model.id} (key #${keyIdx}) returned transient 503/overload (cooling 15s); trying alternate key/model.`
         );
         continue;
       }
 
       if (msg.includes('404') || msg.includes('NOT_FOUND')) {
-        model.dailyExhaustedUntil = errNow + 60 * 60 * 1000;
+        state.unavailableUntil = errNow + 60 * 60 * 1000;
         lastNonQuotaError = err;
         console.warn(
           `[CliniDeck] ${model.id} unavailable (404); rotating to remaining pool models.`
@@ -1508,7 +1634,7 @@ async function generateStructuredWithPool(
     }
   }
 
-  // Every candidate we tried either hit quota or transient overload
+  // Every candidate we tried either hit quota, transient overload, or malformed JSON
   if (textOnlyPrompt) {
     const ext = await tryExternalFreeTextProviders(params.systemInstruction, textOnlyPrompt);
     if (ext) {
@@ -1521,12 +1647,25 @@ async function generateStructuredWithPool(
     }
   }
 
+  if (lastNonQuotaError instanceof SyntaxError) {
+    throw lastNonQuotaError;
+  }
+
   const checkNow = Date.now();
-  const anyCooling = eligiblePool.some(
-    (m) => m.cooldownUntil > checkNow || m.dailyExhaustedUntil > checkNow
-  );
-  if (anyCooling) {
-    throwCoolingErrorForPool(eligiblePool, checkNow);
+  let anyQuotaCooling = false;
+  for (const m of eligiblePool) {
+    for (let k = 0; k < keyCount; k++) {
+      const s = getKeyModelState(k, m.id);
+      if (s.cooldownUntil > checkNow || s.dailyExhaustedUntil > checkNow) {
+        anyQuotaCooling = true;
+        break;
+      }
+    }
+    if (anyQuotaCooling) break;
+  }
+
+  if (anyQuotaCooling && !(lastNonQuotaError instanceof SyntaxError)) {
+    throwCoolingErrorForPool(eligiblePool, checkNow, keyCount);
   }
 
   throw lastNonQuotaError ?? new AllModelsCoolingError(25, 'minute');
@@ -1676,20 +1815,38 @@ function parseGeminiJsonSafe(rawText: string): Record<string, unknown> {
       }
     }
 
-    // Salvage complete card objects if response was truncated mid-stream
-    const cardMatches = cleaned.match(/\{[^{}]*"front"\s*:\s*"[^"]*"[^{}]*"back"\s*:\s*"[^"]*"[^{}]*\}/g);
-    if (cardMatches && cardMatches.length > 0) {
-      const salvagedCards: Record<string, unknown>[] = [];
-      for (const m of cardMatches) {
+    // Salvage complete study / Anki objects if response was truncated mid-stream
+    const parseSalvagedList = (regex: RegExp) => {
+      const matches = cleaned.match(regex) || [];
+      const out: Record<string, unknown>[] = [];
+      for (const m of matches) {
         try {
-          salvagedCards.push(JSON.parse(m.replace(/,\s*([}\]])/g, '$1')) as Record<string, unknown>);
+          out.push(JSON.parse(m.replace(/,\s*([}\]])/g, '$1')) as Record<string, unknown>);
         } catch {
           // Skip malformed item
         }
       }
-      if (salvagedCards.length > 0) {
-        return { cards: salvagedCards, topicRecalls: [] };
-      }
+      return out;
+    };
+
+    const salvagedCards = parseSalvagedList(
+      /\{[^{}]*"front"\s*:\s*"[^"]*"[^{}]*"back"\s*:\s*"[^"]*"[^{}]*\}/g
+    );
+    const salvagedQAs = parseSalvagedList(
+      /\{[^{}]*"question"\s*:\s*"[^"]*"[^{}]*"answer"\s*:\s*"[^"]*"[^{}]*\}/g
+    );
+    const salvagedMcqs = parseSalvagedList(
+      /\{[^{}]*"stem"\s*:\s*"[^"]*"[^{}]*"options"\s*:\s*\[[^\]]*\][^{}]*\}/g
+    );
+
+    if (salvagedCards.length > 0 || salvagedQAs.length > 0 || salvagedMcqs.length > 0) {
+      return {
+        cards: salvagedCards,
+        flashcards: salvagedCards,
+        qaItems: salvagedQAs,
+        mcqs: salvagedMcqs,
+        topicRecalls: [],
+      };
     }
 
     return JSON.parse(cleaned) as Record<string, unknown>;
@@ -1900,6 +2057,7 @@ app.get('/api/admin/models', adminRateLimiter, requireAdminAuth, (_req: Request,
 });
 
 app.post('/api/admin/reset-models', adminRateLimiter, requireAdminAuth, (_req: Request, res: Response) => {
+  keyModelStateMap.clear();
   for (const m of MODEL_POOL) {
     m.cooldownUntil = 0;
     m.dailyExhaustedUntil = 0;
@@ -1965,7 +2123,6 @@ app.post(
           ? `This uploaded micro-PDF contains ${parsedPages.length} page(s) from "${sourceFile}" corresponding strictly to original document page numbers: ${parsedPages.map((p: number, i: number) => `Slide/Page ${i + 1} = p. ${p}`).join(', ')}. Tag every flashcard, Q&A item, and MCQ with its exact original pageNumber (e.g., "p. ${parsedPages[0]}").`
           : `Source document: "${sourceFile}".`;
 
-      const ai = getGeminiClient();
       const focusGuidance = buildFocusInstruction(focus);
       const densityGuidance = buildBatchDensityTargets(density, pageCountInBatch);
 
@@ -1987,21 +2144,25 @@ app.post(
         .filter(Boolean)
         .join('\n\n');
 
-      const { response, modelUsed, modelLabel } = await generateStructuredWithPool(ai, {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: file.buffer.toString('base64'),
+      const { response, parsedJson, modelUsed, modelLabel } = await generateStructuredWithPool(
+        null,
+        {
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: file.buffer.toString('base64'),
+                },
               },
-            },
-            { text: userPrompt },
-          ],
-        },
-        systemInstruction,
-        responseSchema: batchResponseSchema,
-      });
+              { text: userPrompt },
+            ],
+          },
+          systemInstruction,
+          responseSchema: batchResponseSchema,
+          validateJson: true,
+        }
+      );
 
       res.setHeader('Cache-Control', 'no-store');
       const rawText = (response.text ?? '').trim();
@@ -2020,7 +2181,7 @@ app.post(
         return;
       }
 
-      const parsed = parseGeminiJsonSafe(rawText);
+      const parsed = parsedJson ?? parseGeminiJsonSafe(rawText);
       const fallbackTitle =
         customTitle || sourceFile.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ');
       const sanitized = sanitizeExtractedPayload(parsed, fallbackTitle, {
@@ -2085,7 +2246,6 @@ app.post(
         return;
       }
 
-      const ai = getGeminiClient();
       const focusGuidance = buildFocusInstruction(focus);
       const countTarget =
         density === 'ultra_dense'
@@ -2128,10 +2288,11 @@ app.post(
         });
       }
 
-      const { response } = await generateStructuredWithPool(ai, {
+      const { response, parsedJson } = await generateStructuredWithPool(null, {
         contents: { parts },
         systemInstruction,
         responseSchema: extractionResponseSchema,
+        validateJson: true,
       });
 
       res.setHeader('Cache-Control', 'no-store');
@@ -2143,7 +2304,7 @@ app.post(
         return;
       }
 
-      const parsed = parseGeminiJsonSafe(rawText);
+      const parsed = parsedJson ?? parseGeminiJsonSafe(rawText);
       const sourceName = file ? file.originalname : 'Pasted Medical Notes';
       const fallbackTitle =
         customTitle ||
@@ -2202,8 +2363,6 @@ app.post(
       return;
     }
 
-    const ai = getGeminiClient();
-
     const formatRule =
       focusFormat === 'clinical_vignette'
         ? 'Generate strictly "clinical_vignette" format items.'
@@ -2224,16 +2383,17 @@ app.post(
       .filter(Boolean)
       .join('\n');
 
-    const { response } = await generateStructuredWithPool(ai, {
+    const { response, parsedJson } = await generateStructuredWithPool(null, {
       contents: prompt,
       systemInstruction:
         'You are a senior NEET PG faculty educator. Return strictly valid JSON matching the schema with accurate, exam-tested clinical medicine and zero markdown formatting inside fields.',
       responseSchema: additionalItemsSchema,
+      validateJson: true,
     });
 
     res.setHeader('Cache-Control', 'no-store');
     const rawText = (response.text ?? '').trim();
-    const parsed = rawText ? parseGeminiJsonSafe(rawText) : {};
+    const parsed = parsedJson ?? (rawText ? parseGeminiJsonSafe(rawText) : {});
     const sanitized = sanitizeExtractedPayload(parsed, title, {
       fallbackPageLabel: 'Supplemental',
     });
@@ -2257,6 +2417,83 @@ function sanitizeAnkiFieldServer(value: string): string {
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
+
+function normalizeAnkiKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function buildAnkiDensityTargets(density: string, pageCountInBatch: number, isPdf: boolean): string {
+  const n = Math.max(1, pageCountInBatch);
+  if (density === 'ultra_dense') {
+    if (isPdf) {
+      const min = Math.max(12, Math.min(45, n * 12));
+      const max = Math.min(60, n * 16 + 4);
+      return [
+        `ULTRA-DENSE ANKI MODE (${n} page${n > 1 ? 's' : ''} in this slice):`,
+        'Distill EVERY single atomic fact, drug of choice, side effect, receptor, cutoff, exception, triad, diagnostic sign, enzyme, syndrome association, and table cell into its own card.',
+        `Target ${min}-${max} unique atomic Anki cards across these ${n} page(s). Keep every card concise and strictly non-overlapping.`,
+      ].join(' ');
+    }
+    return [
+      'ULTRA-DENSE ANKI MODE:',
+      'Distill EVERY single atomic fact, number, association, mechanism, exception, diagnostic clue, and management step in the text into its own card.',
+      'Target 18-30 unique atomic Anki cards (more if the text is very long).',
+    ].join(' ');
+  }
+  if (density === 'standard') {
+    if (isPdf) {
+      const min = Math.max(5, Math.min(20, n * 4));
+      const max = Math.min(30, n * 6 + 2);
+      return [
+        `STANDARD ANKI MODE (${n} page${n > 1 ? 's' : ''} in this slice):`,
+        'Cover the core high-yield concepts, diagnoses, drugs of choice, mechanisms, and key facts on every page without over-splitting minor details.',
+        `Target ${min}-${max} unique atomic Anki cards across these ${n} page(s).`,
+      ].join(' ');
+    }
+    return [
+      'STANDARD ANKI MODE:',
+      'Cover the core high-yield facts and clinical concepts cleanly with concise atomic cards.',
+      'Target 6-12 unique atomic Anki cards.',
+    ].join(' ');
+  }
+  // Exhaustive (default)
+  if (isPdf) {
+    const min = Math.max(8, Math.min(30, n * 7));
+    const max = Math.min(45, n * 10 + 4);
+    return [
+      `EXHAUSTIVE ANKI MODE (${n} page${n > 1 ? 's' : ''} in this slice):`,
+      'Walk thoroughly through every page covering all topics, headings, tables, drugs, investigations, mechanisms, numerical cutoffs, and clinical vignettes.',
+      `Target ${min}-${max} unique atomic Anki cards across these ${n} page(s).`,
+    ].join(' ');
+  }
+  return [
+    'EXHAUSTIVE ANKI MODE:',
+    'Cover every topic, fact, relationship, diagnostic clue, and clinical implication present in the text.',
+    'Target 12-20 unique atomic Anki cards.',
+  ].join(' ');
+}
+
+function buildAnkiGenerateMoreTarget(density: string): { label: string; min: number; max: number } {
+  if (density === 'ultra_dense') {
+    return { label: 'ULTRA-DENSE', min: 22, max: 30 };
+  }
+  if (density === 'standard') {
+    return { label: 'STANDARD', min: 8, max: 12 };
+  }
+  return { label: 'EXHAUSTIVE', min: 14, max: 20 };
+}
+
+const ANKI_VARIATION_ANGLES = [
+  'differential diagnoses, look-alike traps, and distinguishing bedside findings',
+  'mechanisms of action, pathophysiology steps, and receptor/enzyme pathways',
+  'first-line vs second-line investigations, gold standards, and numerical cutoffs',
+  'drug of choice, contraindications, adverse effects, and antidotes',
+  'clinical vignettes, atypical presentations, and next-best-step management',
+  'high-yield exceptions, eponymous signs, triads, and classic exam one-liners',
+];
 
 const ankiCardsResponseSchema = {
   type: Type.OBJECT,
@@ -2322,6 +2559,10 @@ app.post(
         : fallbackDeckFromFile || 'CliniDeck';
     const defaultTags =
       typeof req.body?.tags === 'string' ? sanitizeAnkiFieldServer(req.body.tags.trim()) : '';
+    const density =
+      req.body?.density === 'standard' || req.body?.density === 'ultra_dense'
+        ? req.body.density
+        : 'exhaustive';
 
     if (!file && !text) {
       res.status(400).json({ error: 'Please upload a PDF or provide source text to generate Anki cards.' });
@@ -2346,8 +2587,6 @@ app.post(
       });
       return;
     }
-
-    const ai = getGeminiClient();
 
     const systemInstruction = [
       'You are a professional medical Anki card creator.',
@@ -2378,6 +2617,7 @@ app.post(
         .split(',')
         .map((s: string) => Number.parseInt(s.trim(), 10))
         .filter((n: number) => Number.isFinite(n) && n > 0);
+      const densityGuidance = buildAnkiDensityTargets(density, Math.max(1, parsedPages.length), true);
       const pageContext =
         parsedPages.length > 0
           ? `These PDF pages correspond to "${sourceFile || 'document'}" pages ${parsedPages.join(', ')}.`
@@ -2393,6 +2633,7 @@ app.post(
       parts.push({
         text: [
           'Go LINE BY LINE through every page in this PDF slice and create Anki cards covering all facts, clinical concepts, tables, and mechanisms.',
+          densityGuidance,
           'Include a balanced mix of one_word (with full context), fill_blank (with ______), and descriptive (clinical-approach) cards.',
           pageContext,
           'Skip purely blank dividers or cover pages with no factual content.',
@@ -2401,8 +2642,10 @@ app.post(
           .join('\n'),
       });
     } else {
+      const densityGuidance = buildAnkiDensityTargets(density, 1, false);
       parts.push({
         text: [
+          densityGuidance,
           'Go LINE BY LINE through the following text and create Anki cards with a balanced mix of one_word (with full context), fill_blank (using ______), and descriptive (clinical-approach) cards:',
           '',
           text,
@@ -2410,11 +2653,15 @@ app.post(
       });
     }
 
-    const { response, modelLabel, switchedFrom } = await generateStructuredWithPool(ai, {
-      contents: { parts },
-      systemInstruction,
-      responseSchema: ankiCardsResponseSchema,
-    });
+    const { response, parsedJson, modelLabel, switchedFrom } = await generateStructuredWithPool(
+      null,
+      {
+        contents: { parts },
+        systemInstruction,
+        responseSchema: ankiCardsResponseSchema,
+        validateJson: true,
+      }
+    );
 
     res.setHeader('Cache-Control', 'no-store');
     const rawText = (response.text ?? '').trim();
@@ -2423,7 +2670,7 @@ app.post(
       return;
     }
 
-    const parsed = parseGeminiJsonSafe(rawText);
+    const parsed = parsedJson ?? parseGeminiJsonSafe(rawText);
     const rawCards = Array.isArray(parsed.cards) ? parsed.cards : [];
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -2458,6 +2705,7 @@ app.post(
       cards,
       topicRecalls: sanitizeTopicRecalls(parsed.topicRecalls, suffix),
       deckName,
+      density,
       modelLabel,
       switchedFrom,
     });
@@ -2466,6 +2714,151 @@ app.post(
     sendFormattedAiError(res, err);
   }
 });
+
+app.post(
+  '/api/anki-cards/generate-more',
+  aiAuthOrGuestGuard,
+  aiRateLimiter,
+  aiConcurrencyLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const deckNameRaw = typeof req.body?.deckName === 'string' ? req.body.deckName.trim() : '';
+      const deckName = deckNameRaw ? sanitizeAnkiFieldServer(deckNameRaw) : 'CliniDeck';
+      const defaultTags =
+        typeof req.body?.tags === 'string' ? sanitizeAnkiFieldServer(req.body.tags.trim()) : '';
+      const density =
+        req.body?.density === 'standard' || req.body?.density === 'ultra_dense'
+          ? req.body.density
+          : 'exhaustive';
+      const sourceText =
+        typeof req.body?.sourceText === 'string' ? req.body.sourceText.trim() : '';
+      const topics = Array.isArray(req.body?.topics)
+        ? req.body.topics.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 24)
+        : [];
+      const existingPrompts: string[] = Array.isArray(req.body?.existingPrompts)
+        ? req.body.existingPrompts
+            .map((p: unknown) => String(p).trim())
+            .filter(Boolean)
+            .slice(0, 120)
+        : [];
+      const generationNonce: string =
+        typeof req.body?.generationNonce === 'string' && req.body.generationNonce.trim()
+          ? req.body.generationNonce.trim().slice(0, 64)
+          : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      if (!deckNameRaw && !sourceText && topics.length === 0 && existingPrompts.length === 0) {
+        res.status(400).json({
+          error: 'Provide a deck name, existing cards, topics, or source text to generate more Anki cards.',
+        });
+        return;
+      }
+
+      if (sourceText && sourceText.length > MAX_TEXT_CHARS) {
+        res.status(400).json({
+          error: `Input text exceeds the ${MAX_TEXT_CHARS.toLocaleString()} character limit.`,
+        });
+        return;
+      }
+
+      const target = buildAnkiGenerateMoreTarget(density);
+      const angleSeed =
+        Math.abs(
+          Array.from<string>(generationNonce).reduce(
+            (acc: number, ch: string) => acc * 31 + ch.charCodeAt(0),
+            7
+          )
+        ) % ANKI_VARIATION_ANGLES.length;
+      const focusAngle = ANKI_VARIATION_ANGLES[angleSeed];
+
+      const systemInstruction = [
+        'You are a professional medical Anki card creator generating BRAND-NEW, STRICTLY UNIQUE expansion cards for an existing deck.',
+        'Stick strictly to two principles:',
+        '1) Minimum information principle: keep each card atomic, focused, and uncluttered without losing clinical depth.',
+        '2) Optimize wording: keep FULL CONTEXT intact in every question so it is never ambiguous on its own.',
+        'Generate a balanced mix of three card styles (set cardStyle accurately):',
+        '- "one_word": Rapid-recall cue with full context on front, crisp term + clinical approach on back.',
+        '- "fill_blank": Fill-in-the-blank using ______ with full clinical context on front, missing term(s) + clinical approach on back.',
+        '- "descriptive": Clinical-approach question asking why/how/management/differentiation on front, structured clinical answer on back.',
+        'STRICT UNIQUENESS RULE: Every single card you generate must test a NEW fact, angle, mechanism, exception, differential, or sub-detail that is NOT already covered by or paraphrased from the existing cards list.',
+        'CRITICAL FORMATTING: Never use colons (:) or arrows (->, =>, →, ←, ↔) anywhere inside front, back, or tags. Use semicolons (;) to separate points.',
+      ].join('\n');
+
+      const promptParts = [
+        `${target.label} EXPANSION MODE (Batch ID ${generationNonce}):`,
+        `Deck: "${deckName}".`,
+        topics.length > 0 ? `Core topics: ${topics.join(', ')}.` : '',
+        `Create ${target.min}-${target.max} BRAND-NEW, STRICTLY UNIQUE atomic Anki cards.`,
+        `Prioritize fresh angles emphasizing: ${focusAngle}.`,
+        sourceText
+          ? `Ground all new cards strictly in this source text while avoiding facts already tested in existing cards:\n${sourceText}`
+          : 'Base the new cards on the same medical subject, deck title, topics, and clinical concepts reflected in the existing cards below.',
+        existingPrompts.length > 0
+          ? `DO NOT DUPLICATE, REPHRASE, OR REPEAT any of these existing card prompts (all ${existingPrompts.length} listed):\n- ${existingPrompts.join('\n- ')}`
+          : '',
+      ].filter(Boolean);
+
+      const { response, parsedJson, modelLabel, switchedFrom } = await generateStructuredWithPool(
+        null,
+        {
+          contents: { parts: [{ text: promptParts.join('\n\n') }] },
+          systemInstruction,
+          responseSchema: ankiCardsResponseSchema,
+          validateJson: true,
+        }
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'No additional Anki cards could be generated.' });
+        return;
+      }
+
+      const parsed = parsedJson ?? parseGeminiJsonSafe(rawText);
+      const rawCards = Array.isArray(parsed.cards) ? parsed.cards : [];
+      const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const seenKeys = new Set(existingPrompts.map((p) => normalizeAnkiKey(p)).filter(Boolean));
+      const cards = rawCards
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item, idx) => {
+          const rawStyle = String(item.cardStyle || '').trim();
+          const cardStyle =
+            rawStyle === 'one_word' || rawStyle === 'fill_blank' || rawStyle === 'descriptive'
+              ? rawStyle
+              : 'descriptive';
+          return {
+            id: `anki_${suffix}_${idx}`,
+            noteType: 'Basic',
+            deckName,
+            front: sanitizeAnkiFieldServer(String(item.front || '')),
+            back: sanitizeAnkiFieldServer(String(item.back || '')),
+            tags: defaultTags || sanitizeAnkiFieldServer(String(item.tags || '')).replace(/\s+/g, '_'),
+            cardStyle,
+          };
+        })
+        .filter((c) => {
+          if (!c.front.length || !c.back.length) return false;
+          const key = normalizeAnkiKey(c.front);
+          if (!key || seenKeys.has(key)) return false;
+          seenKeys.add(key);
+          return true;
+        });
+
+      res.json({
+        cards,
+        topicRecalls: sanitizeTopicRecalls(parsed.topicRecalls, suffix),
+        deckName,
+        density,
+        modelLabel,
+        switchedFrom,
+      });
+    } catch (err: unknown) {
+      console.error('[CliniDeck anki-cards/generate-more error]:', err);
+      sendFormattedAiError(res, err);
+    }
+  }
+);
 
 app.post(
   '/api/topic-recall',
@@ -2489,7 +2882,6 @@ app.post(
       return;
     }
 
-    const ai = getGeminiClient();
     const systemInstruction = [
       'You are an expert medical & rapid-recall educator.',
       'For each important topic in the study deck, create a structured active-recall sheet containing:',
@@ -2511,7 +2903,7 @@ app.post(
       .filter(Boolean)
       .join('\n\n');
 
-    const { response, modelLabel } = await generateStructuredWithPool(ai, {
+    const { response, parsedJson, modelLabel } = await generateStructuredWithPool(null, {
       contents: { parts: [{ text: userPrompt }] },
       systemInstruction,
       responseSchema: {
@@ -2524,11 +2916,12 @@ app.post(
         },
         required: ['topicRecalls'],
       },
+      validateJson: true,
     });
 
     res.setHeader('Cache-Control', 'no-store');
     const rawText = (response.text ?? '').trim();
-    const parsed = rawText ? parseGeminiJsonSafe(rawText) : {};
+    const parsed = parsedJson ?? (rawText ? parseGeminiJsonSafe(rawText) : {});
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const topicRecalls = sanitizeTopicRecalls(parsed.topicRecalls, suffix);
 
@@ -2666,7 +3059,9 @@ export function __setGoogleCertsFetcherForTest(
   }
 }
 
-export function __setGeminiClientFactoryForTest(factory: (() => GoogleGenAI) | null) {
+export function __setGeminiClientFactoryForTest(
+  factory: ((keyIndex?: number) => GoogleGenAI) | null
+) {
   geminiClientFactoryForTest = factory;
 }
 
@@ -2689,6 +3084,7 @@ export function __resetServerStateForTest() {
   aiRateLimitMap.clear();
   adminRateLimitMap.clear();
   aiClientInFlightMap.clear();
+  keyModelStateMap.clear();
   aiConcurrentInFlight = 0;
   cachedGoogleCerts = null;
   lastForcedCertRefreshAt = 0;

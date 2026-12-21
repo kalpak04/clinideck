@@ -266,4 +266,259 @@ describe('Priority 4: Gemini & PDF Server Integration (Deterministic Mocked AI)'
     expect(res.status).toBe(500);
     expect(String(res.body.error)).toContain('Could not process medical notes');
   });
+
+  it('rotates across remaining Gemini API keys when one key hits daily quota without pausing extraction', async () => {
+    process.env.TEST_MULTI_KEY = 'true';
+    process.env.GEMINI_API_KEY = 'key_exhausted_0,key_healthy_1';
+
+    __setGeminiClientFactoryForTest((keyIndex = 0) =>
+      ({
+        models: {
+          generateContent: vi.fn(async () => {
+            if (keyIndex === 0) {
+              throw new Error('429 GenerateRequestsPerDayPerProjectPerModel exceeded');
+            }
+            return {
+              text: JSON.stringify({
+                title: 'Multi-Key Recovery',
+                subject: 'Pharmacology',
+                summary: 'Recovered via second key.',
+                keyTopics: ['Atropine'],
+                flashcards: [
+                  {
+                    format: 'exam_one_liner',
+                    topic: 'Atropine',
+                    pageNumber: 'p. 1',
+                    front: 'DOC for organophosphate poisoning?',
+                    back: 'Atropine + Pralidoxime',
+                    clinicalPearl: 'Titrate atropine to clear secretions.',
+                  },
+                ],
+                qaItems: [],
+                mcqs: [],
+                topicRecalls: [],
+              }),
+            };
+          }),
+        },
+      }) as unknown as GoogleGenAI
+    );
+
+    const pdfBytes = await createSamplePdfBytes(1);
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), 'pharma.pdf');
+    form.append('pageList', '1');
+
+    const res = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/extract-batch',
+      body: form,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.title).toBe('Multi-Key Recovery');
+    expect((res.body.flashcards as Array<unknown>).length).toBe(1);
+  });
+
+  it('retries with alternate model on malformed JSON before returning 502 and salvages truncated flashcards', async () => {
+    const truncatedStudy =
+      '{"title":"Cardio","flashcards":[{"format":"exam_one_liner","topic":"ECG","front":"Sawtooth waves?","back":"Atrial flutter"},{"front":"Broken';
+    const salvaged = parseGeminiJsonSafe(truncatedStudy);
+    expect((salvaged.flashcards as Array<unknown>).length).toBe(1);
+
+    let attempts = 0;
+    __setGeminiClientFactoryForTest(
+      () =>
+        ({
+          models: {
+            generateContent: vi.fn(async () => {
+              attempts += 1;
+              if (attempts === 1) {
+                return { text: 'Invalid non-json response from first model' };
+              }
+              return {
+                text: JSON.stringify({
+                  title: 'Recovered From Retry',
+                  subject: 'Medicine',
+                  summary: 'Recovered',
+                  keyTopics: ['ECG'],
+                  flashcards: [
+                    {
+                      format: 'exam_one_liner',
+                      topic: 'ECG',
+                      pageNumber: 'p. 1',
+                      front: 'Sawtooth waves?',
+                      back: 'Atrial flutter',
+                      clinicalPearl: '2:1 AV block common.',
+                    },
+                  ],
+                  qaItems: [],
+                  mcqs: [],
+                  topicRecalls: [],
+                }),
+              };
+            }),
+          },
+        }) as unknown as GoogleGenAI
+    );
+
+    const pdfBytes = await createSamplePdfBytes(1);
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), 'ecg.pdf');
+    form.append('pageList', '1');
+
+    const res = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/extract-batch',
+      body: form,
+    });
+    expect(attempts).toBe(2);
+    expect(res.status).toBe(200);
+    expect(res.body.title).toBe('Recovered From Retry');
+  });
+
+  it('does not misclassify 404 NOT_FOUND models as daily quota exhaustion', async () => {
+    __setGeminiClientFactoryForTest(
+      () =>
+        ({
+          models: {
+            generateContent: vi.fn(async () => {
+              throw new Error('404 NOT_FOUND: model not found');
+            }),
+          },
+        }) as unknown as GoogleGenAI
+    );
+
+    const pdfBytes = await createSamplePdfBytes(1);
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), 'm.pdf');
+    form.append('pageList', '1');
+
+    const res = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/extract-batch',
+      body: form,
+    });
+    expect(res.status).toBe(502);
+    expect(res.body.quotaScope).toBeUndefined();
+  });
+
+  it('POST /api/anki-cards applies standard, exhaustive, and ultra_dense density targets', async () => {
+    const capturedPrompts: string[] = [];
+    __setGeminiClientFactoryForTest(
+      () =>
+        ({
+          models: {
+            generateContent: vi.fn(async (req: { contents: { parts: Array<{ text?: string }> } }) => {
+              const textPart = req.contents.parts.map((p) => p.text ?? '').join('\n');
+              capturedPrompts.push(textPart);
+              return {
+                text: JSON.stringify({
+                  cards: [
+                    {
+                      cardStyle: 'one_word',
+                      front: 'Drug of choice for acute PSVT',
+                      back: 'IV Adenosine; rapid push followed by saline flush',
+                      tags: 'cardio',
+                    },
+                  ],
+                  topicRecalls: [],
+                }),
+              };
+            }),
+          },
+        }) as unknown as GoogleGenAI
+    );
+
+    const stdRes = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/anki-cards',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'PSVT DOC is IV Adenosine.', density: 'standard', deckName: 'Cardio' }),
+    });
+    expect(stdRes.status).toBe(200);
+    expect(stdRes.body.density).toBe('standard');
+    expect(capturedPrompts[0]).toContain('STANDARD ANKI MODE');
+
+    const exhRes = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/anki-cards',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'PSVT DOC is IV Adenosine.', density: 'exhaustive', deckName: 'Cardio' }),
+    });
+    expect(exhRes.status).toBe(200);
+    expect(exhRes.body.density).toBe('exhaustive');
+    expect(capturedPrompts[1]).toContain('EXHAUSTIVE ANKI MODE');
+
+    const ultraRes = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/anki-cards',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'PSVT DOC is IV Adenosine.', density: 'ultra_dense', deckName: 'Cardio' }),
+    });
+    expect(ultraRes.status).toBe(200);
+    expect(ultraRes.body.density).toBe('ultra_dense');
+    expect(capturedPrompts[2]).toContain('ULTRA-DENSE ANKI MODE');
+  });
+
+  it('POST /api/anki-cards/generate-more validates input, deduplicates existing cards, and scales by density', async () => {
+    const emptyRes = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/anki-cards/generate-more',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(emptyRes.status).toBe(400);
+
+    let capturedPrompt = '';
+    __setGeminiClientFactoryForTest(
+      () =>
+        ({
+          models: {
+            generateContent: vi.fn(async (req: { contents: { parts: Array<{ text?: string }> } }) => {
+              capturedPrompt = req.contents.parts.map((p) => p.text ?? '').join('\n');
+              return {
+                text: JSON.stringify({
+                  cards: [
+                    {
+                      cardStyle: 'one_word',
+                      front: 'Drug of choice for acute PSVT?',
+                      back: 'IV Adenosine',
+                    },
+                    {
+                      cardStyle: 'fill_blank',
+                      front: 'Unstable PSVT is managed with ______ cardioversion',
+                      back: 'Synchronized DC; unstable -> immediate electricity',
+                    },
+                  ],
+                  topicRecalls: [],
+                }),
+              };
+            }),
+          },
+        }) as unknown as GoogleGenAI
+    );
+
+    const res = await invokeExpressApp(app, {
+      method: 'POST',
+      path: '/api/anki-cards/generate-more',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        deckName: 'Cardio Anki',
+        density: 'ultra_dense',
+        topics: ['PSVT'],
+        existingPrompts: ['Drug of choice for acute PSVT'],
+        generationNonce: 'batch_abc_123',
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.density).toBe('ultra_dense');
+    expect(capturedPrompt).toContain('ULTRA-DENSE EXPANSION MODE');
+    expect(capturedPrompt).toContain('batch_abc_123');
+    expect(capturedPrompt).toContain('Drug of choice for acute PSVT');
+
+    const returnedCards = res.body.cards as Array<{ front: string; back: string }>;
+    expect(returnedCards.length).toBe(1);
+    expect(returnedCards[0].front).toBe('Unstable PSVT is managed with ______ cardioversion');
+    expect(returnedCards[0].back).not.toContain('->');
+  });
 });

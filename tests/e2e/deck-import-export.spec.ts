@@ -92,4 +92,80 @@ test.describe('Deck Management, Import/Export & Theme Persistence', () => {
     });
     await expect(page.locator('aside ul li')).toHaveCount(2);
   });
+
+  test('exports Anki Colon CSV from study deck Export menu and mobile Anki Creator dedicated buttons', async ({
+    page,
+  }) => {
+    // 1. Verify study deck Export menu also provides #separator:colon CSV
+    await page.getByRole('button', { name: /Export/i }).click();
+    const [menuColonDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('menuitem', { name: /Export Anki Colon CSV/i }).click(),
+    ]);
+    expect(menuColonDownload.suggestedFilename()).toMatch(/-anki-colon\.csv$/);
+    const menuColonContent = await fs.readFile((await menuColonDownload.path())!, 'utf-8');
+    expect(menuColonContent.startsWith('#separator:colon\n')).toBe(true);
+    expect(menuColonContent).toContain('#notetype column:1');
+
+    // 2. Switch to mobile viewport and test dedicated Colon CSV download in Anki Card Creator
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.route('**/api/anki-cards', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          cards: [
+            {
+              id: 'anki_m1',
+              noteType: 'Basic',
+              deckName: 'Mobile Cardio',
+              front: 'DOC for acute PSVT',
+              back: 'IV Adenosine; rapid push',
+              tags: 'cardio',
+              cardStyle: 'one_word',
+            },
+          ],
+          topicRecalls: [],
+          deckName: 'Mobile Cardio',
+          density: 'exhaustive',
+          modelLabel: 'Mock',
+        }),
+      });
+    });
+
+    // Open mobile sidebar & navigate to Anki Card Creator
+    await page.getByRole('button', { name: 'Open saved decks sidebar' }).click();
+    await page.getByRole('button', { name: /Anki Card Creator/i }).click();
+
+    await page.getByRole('button', { name: /Paste Text/i }).click();
+    await page.fill('#anki-deck-name', 'Mobile Cardio');
+    await page.fill('#anki-source-text', 'PSVT drug of choice is IV Adenosine.');
+    await page.getByRole('button', { name: /Generate Anki Cards/i }).click();
+
+    // Dedicated mobile button is visible immediately
+    const mobileBtn = page.getByTestId('mobile-download-colon-csv');
+    await expect(mobileBtn).toBeVisible();
+
+    const [mobileDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      mobileBtn.click(),
+    ]);
+    expect(mobileDownload.suggestedFilename()).toBe('mobile-cardio-anki-colon.csv');
+    const mobileCsv = await fs.readFile((await mobileDownload.path())!, 'utf-8');
+    expect(mobileCsv.startsWith('#separator:colon\n')).toBe(true);
+    expect(mobileCsv).toContain('Basic:Mobile Cardio:DOC for acute PSVT:IV Adenosine; rapid push');
+
+    // Selecting the "Anki Colon CSV" tab also exposes a dedicated download button
+    await page.getByRole('button', { name: 'Anki Colon CSV' }).click();
+    const tabBtn = page.getByTestId('tab-download-colon-csv');
+    await expect(tabBtn).toBeVisible();
+
+    const [tabDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      tabBtn.click(),
+    ]);
+    expect(tabDownload.suggestedFilename()).toBe('mobile-cardio-anki-colon.csv');
+    const tabCsv = await fs.readFile((await tabDownload.path())!, 'utf-8');
+    expect(tabCsv.startsWith('#separator:colon\n')).toBe(true);
+  });
 });

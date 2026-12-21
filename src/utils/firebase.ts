@@ -182,11 +182,13 @@ export async function checkAdminStatusServerSide(idToken: string): Promise<boole
  * Returns Authorization header with the signed-in user's Firebase ID token when available,
  * or empty object in Guest Mode.
  */
-export async function getOptionalAuthHeaders(): Promise<Record<string, string>> {
+export async function getOptionalAuthHeaders(
+  forceRefresh = false
+): Promise<Record<string, string>> {
   const services = getFirebaseServices();
   if (!services?.auth.currentUser) return {};
   try {
-    const token = await services.auth.currentUser.getIdToken();
+    const token = await services.auth.currentUser.getIdToken(forceRefresh);
     return token ? { Authorization: `Bearer ${token}` } : {};
   } catch {
     return {};

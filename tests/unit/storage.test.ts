@@ -1,9 +1,10 @@
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
 import {
   __resetStorageDbForTest,
   clearSyncedDecksForScope,
   convertAnkiCardsToStudyDeck,
   convertStudyDeckToSavedAnkiDeck,
+  exportDeckToAnkiColonCsv,
   formatAnkiColonCsv,
   formatAnkiStandardCsv,
   getStorageScope,
@@ -174,6 +175,63 @@ describe('storage & Anki CSV utilities', () => {
       const converted = convertStudyDeckToSavedAnkiDeck(studyDeck);
       expect(converted.deckName).toBe('Pharma');
       expect(converted.cards[0].cardStyle).toBe('fill_blank');
+    });
+
+    it('exports a StudyDeck as colon-separated Anki CSV with delayed mobile URL revocation', async () => {
+      const studyDeck: StudyDeck = {
+        id: 'd_colon',
+        title: 'Cardio: Emergencies',
+        fileName: 'cardio.pdf',
+        subject: 'Medicine',
+        createdAt: '2026-12-21T00:00:00.000Z',
+        summary: '',
+        keyTopics: [],
+        flashcards: [
+          {
+            id: 'f1',
+            format: 'exam_one_liner',
+            topic: 'PSVT',
+            front: 'DOC for PSVT: stable?',
+            back: 'IV Adenosine -> rapid bolus',
+            clinicalPearl: 'Flush with saline',
+            confidence: 'unseen',
+            starred: false,
+          },
+        ],
+        qaItems: [],
+        mcqs: [],
+        quizHistory: [],
+      };
+
+      const capturedBlobs: Blob[] = [];
+      const capturedDownloads: string[] = [];
+      const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj: Blob | MediaSource) => {
+        capturedBlobs.push(obj as Blob);
+        return 'blob:mock-colon';
+      });
+      const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      const clickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, 'click')
+        .mockImplementation(function (this: HTMLAnchorElement) {
+          capturedDownloads.push(this.download);
+        });
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+
+      try {
+        exportDeckToAnkiColonCsv(studyDeck);
+        expect(capturedDownloads).toEqual(['cardio-emergencies-anki-colon.csv']);
+        expect(capturedBlobs).toHaveLength(1);
+        expect(capturedBlobs[0].type).toBe('text/csv;charset=utf-8');
+        const text = await capturedBlobs[0].text();
+        expect(text.startsWith('#separator:colon\n')).toBe(true);
+        expect(text).toContain('Basic:Cardio; Emergencies:DOC for PSVT; stable?:IV Adenosine; rapid bolus');
+        expect(setTimeoutSpy.mock.calls.some((args) => args[1] === 60_000)).toBe(true);
+      } finally {
+        createUrlSpy.mockRestore();
+        revokeUrlSpy.mockRestore();
+        clickSpy.mockRestore();
+        setTimeoutSpy.mockRestore();
+      }
     });
   });
 

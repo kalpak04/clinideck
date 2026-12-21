@@ -20,6 +20,7 @@ import {
 import type {
   AnkiCardItem,
   AnkiCardStyle,
+  ExtractionDensity,
   SavedAnkiDeck,
   TopicRecallItem,
 } from '../types/study';
@@ -70,7 +71,46 @@ const CLINICAL_EXAMPLE =
 const DEAD_SEA_EXAMPLE =
   "The characteristics of the Dead Sea: Salt lake located on the border between Israel and Jordan. Its shoreline is the lowest point on the Earth's surface, averaging 396 m below sea level. It is 74 km long. It is seven times as salty (30% by volume) as the ocean. Its density keeps swimmers afloat. Only simple organisms can live in its saline waters.";
 
-const PAGES_PER_BATCH = 5;
+const ANKI_DENSITY_OPTIONS: Array<{
+  id: ExtractionDensity;
+  label: string;
+  sublabel: string;
+  pagesPerBatch: number;
+  cardsPerPage: number;
+  moreRange: string;
+}> = [
+  {
+    id: 'standard',
+    label: 'Standard',
+    sublabel: '~5–8 cards/pg · 8 pp/batch',
+    pagesPerBatch: 8,
+    cardsPerPage: 6,
+    moreRange: '8–12',
+  },
+  {
+    id: 'exhaustive',
+    label: 'Exhaustive',
+    sublabel: '~10–15 cards/pg · 5 pp/batch',
+    pagesPerBatch: 5,
+    cardsPerPage: 12,
+    moreRange: '14–20',
+  },
+  {
+    id: 'ultra_dense',
+    label: 'Ultra-Dense',
+    sublabel: '~18–25+ cards/pg · 3 pp/batch',
+    pagesPerBatch: 3,
+    cardsPerPage: 22,
+    moreRange: '22–30',
+  },
+];
+
+function normalizeAnkiPromptKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
 
 export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
   savedAnkiDecks,
@@ -85,6 +125,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const [inputMode, setInputMode] = useState<InputMode>('pdf');
+  const [density, setDensity] = useState<ExtractionDensity>('exhaustive');
   const [deckName, setDeckName] = useState('NEET PG Anki');
   const [deckNameEdited, setDeckNameEdited] = useState(false);
   const [defaultTags, setDefaultTags] = useState('');
@@ -97,6 +138,8 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
   const [styleFilter, setStyleFilter] = useState<'all' | AnkiCardStyle>('all');
   const [editorPage, setEditorPage] = useState(0);
   const [activeTab, setActiveTab] = useState<OutputTab>('editor');
+  const [isGeneratingMore, setIsGeneratingMore] = useState(false);
+  const [generatingMoreDeckId, setGeneratingMoreDeckId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!activeAnkiDeckId) return;
@@ -105,6 +148,9 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
     setDeckName(found.deckName);
     setDeckNameEdited(true);
     setDefaultTags(found.defaultTags);
+    if (found.extractionDensity) {
+      setDensity(found.extractionDensity);
+    }
     setCards(found.cards);
     setTopicRecalls(found.topicRecalls ?? []);
     setStyleFilter('all');
@@ -132,23 +178,30 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
     [cards, deckName, defaultTags]
   );
 
+  const activeDensityMeta = useMemo(
+    () => ANKI_DENSITY_OPTIONS.find((opt) => opt.id === density) ?? ANKI_DENSITY_OPTIONS[1],
+    [density]
+  );
+
   const pdfSummary = useMemo(() => {
     const validItems = queue.filter(
       (q) => !q.inspecting && !q.inspectError && !q.rangeError && q.selectedPages.length > 0
     );
     const totalSelectedPages = validItems.reduce((sum, q) => sum + q.selectedPages.length, 0);
     const estimatedBatches = validItems.reduce(
-      (sum, q) => sum + Math.ceil(q.selectedPages.length / PAGES_PER_BATCH),
+      (sum, q) => sum + Math.ceil(q.selectedPages.length / activeDensityMeta.pagesPerBatch),
       0
     );
+    const estimatedCards = Math.round(totalSelectedPages * activeDensityMeta.cardsPerPage);
     return {
       validItems,
       totalSelectedPages,
       estimatedBatches,
+      estimatedCards,
       hasInspecting: queue.some((q) => q.inspecting),
       hasErrors: queue.some((q) => Boolean(q.inspectError || q.rangeError)),
     };
-  }, [queue]);
+  }, [queue, activeDensityMeta]);
 
   const addPdfFiles = async (fileList: FileList | File[]) => {
     setError(null);
@@ -276,7 +329,8 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
     return !stopRequestedRef.current;
   };
 
-  const fetchAnkiCardsWithRetry = async (
+  const fetchAnkiEndpointWithRetry = async (
+    endpoint: string,
     buildRequest: (signal: AbortSignal) => RequestInit,
     contextLabel?: string
   ) => {
@@ -296,7 +350,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
         ...authHeaders,
       };
 
-      const res = await fetch('/api/anki-cards', {
+      const res = await fetch(endpoint, {
         ...init,
         headers: mergedHeaders,
         signal: controller.signal,
@@ -353,7 +407,8 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
       stopRequestedRef.current = false;
       setIsGenerating(true);
       try {
-        const data = await fetchAnkiCardsWithRetry(
+        const data = await fetchAnkiEndpointWithRetry(
+          '/api/anki-cards',
           (signal) => ({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -361,6 +416,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
               text: trimmed,
               deckName: deckName.trim() || 'CliniDeck',
               tags: defaultTags.trim(),
+              density,
             }),
             signal,
           })
@@ -413,7 +469,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
 
     const batches: Array<{ item: LocalPdfItem; pages: number[] }> = [];
     for (const item of pdfSummary.validItems) {
-      for (const pageChunk of chunkPages(item.selectedPages, PAGES_PER_BATCH)) {
+      for (const pageChunk of chunkPages(item.selectedPages, activeDensityMeta.pagesPerBatch)) {
         batches.push({ item, pages: pageChunk });
       }
     }
@@ -451,10 +507,12 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
           formData.append('file', pdfBlob, batch.item.file.name);
           formData.append('deckName', deckName.trim() || 'CliniDeck');
           formData.append('tags', defaultTags.trim());
+          formData.append('density', density);
           formData.append('sourceFile', batch.item.file.name);
           formData.append('pageList', subSlice.pages.join(','));
 
-          const data = await fetchAnkiCardsWithRetry(
+          const data = await fetchAnkiEndpointWithRetry(
+            '/api/anki-cards',
             (signal) => ({
               method: 'POST',
               body: formData,
@@ -551,6 +609,125 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
     }
   };
 
+  const handleGenerateMoreCards = async (targetSavedDeck?: SavedAnkiDeck) => {
+    const baseDeck =
+      targetSavedDeck ??
+      (activeAnkiDeckId ? savedAnkiDecks.find((d) => d.id === activeAnkiDeckId) : undefined);
+
+    const activeCards = baseDeck && targetSavedDeck ? baseDeck.cards : cards;
+    const activeTopics = baseDeck && targetSavedDeck ? baseDeck.topicRecalls ?? [] : topicRecalls;
+    const effectiveDeckName = (
+      targetSavedDeck ? targetSavedDeck.deckName : deckName
+    ).trim() || 'CliniDeck';
+    const effectiveTags = (targetSavedDeck ? targetSavedDeck.defaultTags : defaultTags).trim();
+    const effectiveDensity = targetSavedDeck?.extractionDensity ?? density;
+
+    if (activeCards.length === 0 && !sourceText.trim()) {
+      setError('Generate or open an Anki deck first before generating more cards.');
+      return;
+    }
+
+    if (targetSavedDeck && activeAnkiDeckId !== targetSavedDeck.id) {
+      onSelectAnkiDeck(targetSavedDeck.id);
+    }
+
+    setError(null);
+    setStatusNotice(null);
+    stopRequestedRef.current = false;
+    setIsGeneratingMore(true);
+    setGeneratingMoreDeckId(baseDeck?.id ?? '__current__');
+
+    try {
+      const existingPrompts = activeCards
+        .map((c) => c.front.trim())
+        .filter(Boolean);
+      const generationNonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const data = await fetchAnkiEndpointWithRetry(
+        '/api/anki-cards/generate-more',
+        (signal) => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deckName: effectiveDeckName,
+            tags: effectiveTags,
+            density: effectiveDensity,
+            topics: activeTopics.map((t) => t.topic).filter(Boolean).slice(0, 24),
+            existingPrompts: existingPrompts.slice(-120),
+            sourceText:
+              !targetSavedDeck && inputMode === 'text' && sourceText.trim()
+                ? sourceText.trim()
+                : '',
+            generationNonce,
+          }),
+          signal,
+        }),
+        'Generating unique cards'
+      );
+
+      const incomingCards: AnkiCardItem[] = Array.isArray(data?.cards) ? data.cards : [];
+      const seenKeys = new Set(existingPrompts.map((p) => normalizeAnkiPromptKey(p)).filter(Boolean));
+      const uniqueNewCards = incomingCards.filter((c) => {
+        if (!c?.front?.trim() || !c?.back?.trim()) return false;
+        const key = normalizeAnkiPromptKey(c.front);
+        if (!key || seenKeys.has(key)) return false;
+        seenKeys.add(key);
+        return true;
+      });
+
+      if (uniqueNewCards.length === 0) {
+        onNotify('No brand-new unique cards were returned. Try clicking again or changing density.', 'info');
+        return;
+      }
+
+      const incomingTopics: TopicRecallItem[] = Array.isArray(data?.topicRecalls)
+        ? data.topicRecalls
+        : [];
+      const mergedCards = [...activeCards, ...uniqueNewCards];
+      const mergedTopics = [
+        ...activeTopics,
+        ...incomingTopics.filter(
+          (nt) => !activeTopics.some((ex) => ex.topic.toLowerCase() === nt.topic.toLowerCase())
+        ),
+      ];
+
+      setCards(mergedCards);
+      setTopicRecalls(mergedTopics);
+      setActiveTab('editor');
+      if (typeof data?.modelLabel === 'string') {
+        setModelUsed(data.modelLabel);
+      }
+
+      if (baseDeck) {
+        const now = new Date().toISOString();
+        onSaveAnkiDeck({
+          ...baseDeck,
+          deckName: effectiveDeckName,
+          defaultTags: effectiveTags,
+          extractionDensity: effectiveDensity,
+          cards: mergedCards,
+          topicRecalls: mergedTopics,
+          updatedAt: now,
+        });
+      }
+
+      onNotify(`Added ${uniqueNewCards.length} unique new Anki cards.`);
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        onNotify('Cancelled generating more cards.');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Failed to generate more Anki cards.';
+        setError(msg);
+        onNotify(msg, 'error');
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setStatusNotice(null);
+      setIsGeneratingMore(false);
+      setGeneratingMoreDeckId(null);
+    }
+  };
+
   const handleSaveAnkiDeckSeparately = () => {
     const validCards = cards.filter((c) => c.front.trim() && c.back.trim());
     if (validCards.length === 0) {
@@ -568,6 +745,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
       defaultTags: defaultTags.trim(),
       cards: validCards,
       topicRecalls,
+      extractionDensity: density,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -628,9 +806,23 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={isGenerating || isGeneratingMore}
+                    onClick={() => void handleGenerateMoreCards(saved)}
+                    title="Generate more unique cards for this deck"
+                    aria-label={`Generate more cards for ${saved.deckName}`}
+                    className="ml-0.5 rounded p-0.5 text-sky-600 hover:bg-sky-100 disabled:opacity-40 dark:text-sky-400 dark:hover:bg-sky-900/60"
+                  >
+                    {generatingMoreDeckId === saved.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => onDeleteAnkiDeck(saved.id)}
                     aria-label={`Delete ${saved.deckName}`}
-                    className="ml-1 rounded p-0.5 text-slate-400 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/70 dark:hover:text-rose-400"
+                    className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/70 dark:hover:text-rose-400"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -682,6 +874,56 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
               placeholder="e.g. high_yield ent_rapid"
               className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:bg-slate-900"
             />
+          </div>
+        </div>
+
+        {/* Extraction Density Selector (matching UploadStage) */}
+        <div className="mt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              Extraction Density (Coverage Depth)
+            </span>
+            {inputMode === 'pdf' && pdfSummary.totalSelectedPages > 0 ? (
+              <span className="font-mono text-[11px] tabular-nums text-sky-700 dark:text-sky-400">
+                ~{pdfSummary.estimatedCards} Anki cards across {pdfSummary.estimatedBatches}{' '}
+                batch{pdfSummary.estimatedBatches > 1 ? 'es' : ''}
+              </span>
+            ) : (
+              <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                Generate More adds ~{activeDensityMeta.moreRange} unique cards
+              </span>
+            )}
+          </div>
+          <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {ANKI_DENSITY_OPTIONS.map((opt) => {
+              const selected = density === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={isGenerating || isGeneratingMore}
+                  onClick={() => setDensity(opt.id)}
+                  className={`rounded-xl border px-3 py-2.5 text-left transition-colors disabled:opacity-60 ${
+                    selected
+                      ? 'border-sky-500 bg-sky-50/70 dark:border-sky-500 dark:bg-sky-950/40'
+                      : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900/60 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <p
+                    className={`text-xs font-semibold ${
+                      selected
+                        ? 'text-sky-800 dark:text-sky-300'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                    {opt.sublabel}
+                  </p>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -1000,7 +1242,7 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
                   exportAnkiCardsToColonCsv(cards, deckName || 'CliniDeck', defaultTags);
                   onNotify('Downloaded Anki colon-separated CSV.');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <Download className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
                 <span>Colon CSV</span>
@@ -1020,6 +1262,25 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
 
               <button
                 type="button"
+                disabled={isGenerating || isGeneratingMore}
+                onClick={() => void handleGenerateMoreCards()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300 dark:hover:bg-sky-900/60"
+              >
+                {isGeneratingMore ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Generating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Generate More Cards</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
                 onClick={handleSaveAnkiDeckSeparately}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-700 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
               >
@@ -1027,6 +1288,22 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
                 <span>{activeAnkiDeckId ? 'Update Anki Deck' : 'Save Anki Deck'}</span>
               </button>
             </div>
+          </div>
+
+          {/* Dedicated Mobile Download Button for Anki Colon CSV */}
+          <div className="border-b border-slate-200 bg-sky-50/70 px-5 py-3 dark:border-slate-800 dark:bg-sky-950/30 sm:hidden">
+            <button
+              type="button"
+              data-testid="mobile-download-colon-csv"
+              onClick={() => {
+                exportAnkiCardsToColonCsv(cards, deckName || 'CliniDeck', defaultTags);
+                onNotify('Downloaded Anki colon-separated CSV.');
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-sky-700 active:bg-sky-800 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+            >
+              <Download className="h-4 w-4 shrink-0" />
+              <span>Download as Colon CSV</span>
+            </button>
           </div>
 
           {/* Tab Content */}
@@ -1189,14 +1466,34 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
                     );
                   })}
 
-                  <button
-                    type="button"
-                    onClick={handleAddManualCard}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-sky-600 dark:hover:text-sky-300"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Add Card</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAddManualCard}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-sky-600 dark:hover:text-sky-300"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add Card</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isGenerating || isGeneratingMore}
+                      onClick={() => void handleGenerateMoreCards()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300 dark:hover:bg-sky-900/60"
+                    >
+                      {isGeneratingMore ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>Generating Unique Cards...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Generate More Cards ({activeDensityMeta.moreRange})</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               );
             })()}
@@ -1207,10 +1504,24 @@ export const AnkiCreatorView: React.FC<AnkiCreatorViewProps> = ({
 
             {activeTab === 'colon_csv' && (
               <div>
-                <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
-                  Ready for Anki Desktop import (File → Import, separator auto-detected via{' '}
-                  <code className="font-mono">#separator:colon</code>).
-                </p>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Ready for Anki Desktop import (File → Import, separator auto-detected via{' '}
+                    <code className="font-mono">#separator:colon</code>).
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="tab-download-colon-csv"
+                    onClick={() => {
+                      exportAnkiCardsToColonCsv(cards, deckName || 'CliniDeck', defaultTags);
+                      onNotify('Downloaded Anki colon-separated CSV.');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-sky-700 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download Colon CSV</span>
+                  </button>
+                </div>
                 <pre className="max-h-[420px] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-emerald-300 dark:border-slate-800">
                   {colonCsvPreview}
                 </pre>

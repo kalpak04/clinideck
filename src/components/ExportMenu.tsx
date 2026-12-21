@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, FileSpreadsheet, FileJson, Printer, ChevronDown } from 'lucide-react';
 import type { StudyDeck } from '../types/study';
-import { exportDeckToAnkiCsv, exportDeckToJson } from '../utils/storage';
+import {
+  exportDeckToAnkiColonCsv,
+  exportDeckToAnkiCsv,
+  exportDeckToJson,
+} from '../utils/storage';
 
 interface ExportMenuProps {
   deck: StudyDeck;
@@ -53,13 +57,34 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ deck, onNotify }) => {
             type="button"
             role="menuitem"
             onClick={() => {
+              exportDeckToAnkiColonCsv(deck);
+              setOpen(false);
+              onNotify('Exported Anki colon-separated CSV.');
+            }}
+            className="flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            <Download className="mt-0.5 h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+            <div>
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Export Anki Colon CSV
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                #separator:colon format for Anki
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
               exportDeckToAnkiCsv(deck);
               setOpen(false);
               onNotify('Exported Anki-ready flashcards CSV.');
             }}
             className="flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800"
           >
-            <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+            <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
             <div>
               <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Export Anki CSV

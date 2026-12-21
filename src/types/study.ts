@@ -39,6 +39,7 @@ export interface SavedAnkiDeck {
   defaultTags: string;
   cards: AnkiCardItem[];
   topicRecalls: TopicRecallItem[];
+  extractionDensity?: ExtractionDensity;
   createdAt: string;
   updatedAt: string;
 }
